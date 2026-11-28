@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { DEFAULT_ANIMATION, DEFAULT_CONFIG, loadConfig, resolveModel } from "../src/config.ts";
+
+test("missing or broken config falls back to the defaults", () => {
+	const dir = mkdtempSync(join(tmpdir(), "subagents-config-"));
+	try {
+		assert.deepEqual(loadConfig(dir, { HOME: dir }), DEFAULT_CONFIG);
+		writeFileSync(join(dir, "config.json"), "{ not json");
+		assert.deepEqual(loadConfig(dir, { HOME: dir }), DEFAULT_CONFIG);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("user config beats the package config, and PI_ATTACH_CONFIG beats both", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-attach-config-"));
+	const home = mkdtempSync(join(tmpdir(), "pi-attach-home-"));
+	const userFile = join(home, ".pi", "agent", "pi-attach.json");
+	const explicit = join(home, "explicit.json");
+	try {
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ concurrency: 2 }));
+		mkdirSync(join(home, ".pi", "agent"), { recursive: true });
+		writeFileSync(userFile, JSON.stringify({ concurrency: 5 }));
+		assert.equal(loadConfig(dir, { HOME: home }).concurrency, 5);
+		writeFileSync(explicit, JSON.stringify({ concurrency: 9 }));
+		assert.equal(loadConfig(dir, { HOME: home, PI_ATTACH_CONFIG: explicit }).concurrency, 9);
+		rmSync(userFile);
+		assert.equal(loadConfig(dir, { HOME: home }).concurrency, 2, "falls back to the package config");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("animation defaults to a single static frame", () => {
+	assert.deepEqual(DEFAULT_CONFIG.animation, { frames: ["●"], intervalMs: 1000 });
+});
+
+test("animation frames and interval are configurable", () => {
+	const dir = mkdtempSync(join(tmpdir(), "subagents-config-"));
+	try {
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ animation: { frames: ["·", "•"], intervalMs: 600 } }));
+		assert.deepEqual(loadConfig(dir, { HOME: dir }).animation, { frames: ["·", "•"], intervalMs: 600 });
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ animation: { frames: [], intervalMs: 5 } }));
+		assert.deepEqual(loadConfig(dir, { HOME: dir }).animation, DEFAULT_ANIMATION, "invalid values fall back");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("glyphs and limits are read from config.json", () => {
+	const dir = mkdtempSync(join(tmpdir(), "subagents-config-"));
+	try {
+		writeFileSync(
+			join(dir, "config.json"),
+			JSON.stringify({ key: "ctrl+alt+s", concurrency: 2, maxRows: 3, glyphs: { done: "DONE", failed: "" } }),
+		);
+		const config = loadConfig(dir, { HOME: dir });
+		assert.equal(config.key, "ctrl+alt+s");
+		assert.equal(config.concurrency, 2);
+		assert.equal(config.maxRows, 3);
+		assert.equal(config.glyphs.done, "DONE");
+		assert.equal(config.glyphs.failed, DEFAULT_CONFIG.glyphs.failed, "an empty glyph keeps the default");
+		assert.equal(config.glyphs.queued, DEFAULT_CONFIG.glyphs.queued);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("model roles resolve in Claude's layer order", () => {
+	const config = {
+		models: { fast: "cliproxyapi/gemini-3-flash", deep: "cliproxyapi/gpt-6-sol" },
+		agentModels: { Explore: "fast", Reviewer: "inherit", "*": "deep" },
+	};
+	// 1. the Parent's per-Task request wins
+	assert.deepEqual(resolveModel("Explore", "deep", config, "deep"), { model: "cliproxyapi/gpt-6-sol", source: "request", role: "deep" });
+	// 2. an explicit config entry for this agent
+	assert.equal(resolveModel("Explore", "deep", config).model, "cliproxyapi/gemini-3-flash");
+	// 3. the agent file, above the "*" default
+	assert.equal(resolveModel("Solo", "fast", config).model, "cliproxyapi/gemini-3-flash");
+	// 4. the "*" default fills agents that say nothing
+	assert.equal(resolveModel("Solo", undefined, config).model, "cliproxyapi/gpt-6-sol");
+	// 5. inherit stops the search, even with a "*" default
+	assert.deepEqual(resolveModel("Reviewer", undefined, config), { source: "inherit", role: "inherit" });
+	assert.deepEqual(resolveModel("Solo", "inherit", { models: {}, agentModels: { "*": "fast" } }), { source: "inherit", role: "inherit" });
+	assert.deepEqual(resolveModel("Solo", undefined, { models: {}, agentModels: {} }), { source: "inherit" });
+});
+
+test("forceModel overrides every other layer", () => {
+	const config = { models: { fast: "cliproxyapi/gemini-3-flash", forced: "cliproxyapi/gpt-6-sol" }, agentModels: { Explore: "fast" }, forceModel: "forced" };
+	assert.deepEqual(resolveModel("Explore", "inherit", config, "fast"), { model: "cliproxyapi/gpt-6-sol", source: "forced", role: "forced" });
+});
+
+test("a raw model id is passed through, and an unknown requested role warns", () => {
+	assert.equal(resolveModel("Solo", "provider/raw-id", { models: {}, agentModels: {} }).model, "provider/raw-id");
+	const unknown = resolveModel("Solo", undefined, { models: {}, agentModels: {} }, "turbo");
+	assert.equal(unknown.model, undefined);
+	assert.match(unknown.warning ?? "", /Unknown model role "turbo"/);
+});
+
+test("a token budget is read from config.json", () => {
+	const dir = mkdtempSync(join(tmpdir(), "subagents-config-"));
+	try {
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ budget: { maxTokensPerTask: 50000 } }));
+		assert.equal(loadConfig(dir, { HOME: dir }).maxTokensPerTask, 50000);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

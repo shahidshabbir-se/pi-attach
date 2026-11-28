@@ -1,0 +1,64 @@
+{
+  "name": "pi-attach",
+  "version": "0.1.0",
+  "description": "Subagents for Pi you can attach to — live transcripts, steering and resume, drawn by Pi's own TUI.",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "subagents",
+    "sub-agent",
+    "agents",
+    "multi-agent",
+    "agent-orchestration",
+    "background-agents",
+    "delegation",
+    "steering",
+    "claude-code",
+    "tui"
+  ],
+  "license": "MIT",
+  "author": "Shahid Shabbir",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shahidshabbir-se/pi-attach.git"
+  },
+  "homepage": "https://github.com/shahidshabbir-se/pi-attach#readme",
+  "bugs": {
+    "url": "https://github.com/shahidshabbir-se/pi-attach/issues"
+  },
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "image": "https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/attach.png"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "agents",
+    "docs",
+    "GLOSSARY.md",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test 'test/*.test.ts'",
+    "test:tui": "python3 test/tui-probe.py",
+    "check": "bun build index.ts --target node --packages external --outfile /tmp/pi-attach-build.js"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
+    "typebox": "^1.4.7"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,0 +1,174 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+/** One glyph per settled state. Unicode by default; swap in Nerd Font glyphs here. */
+export interface Glyphs {
+	queued: string;
+	done: string;
+	failed: string;
+	stopped: string;
+}
+
+export const DEFAULT_GLYPHS: Glyphs = {
+	queued: "◌",
+	done: "✓",
+	failed: "✗",
+	stopped: "■",
+};
+
+/** Currently-running indicator: one frame means a static glyph. */
+export interface Animation {
+	frames: string[];
+	intervalMs: number;
+}
+
+export const DEFAULT_ANIMATION: Animation = { frames: ["●"], intervalMs: 1000 };
+
+export interface SubagentsConfig {
+	/** Key that focuses the Agent List. Extension shortcuts are literal strings in Pi, so this cannot live in keybindings.json. */
+	key: string;
+	/** Running Subagents allowed at once per Parent. Further Tasks queue. */
+	concurrency: number;
+	/** Rows the Agent List shows before collapsing the rest into a summary row. */
+	maxRows: number;
+	/** Per-state glyphs, so a font with icon glyphs can be used without editing code. */
+	glyphs: Glyphs;
+	/** Optional animation for a running Task; a single frame keeps it static. */
+	animation: Animation;
+	/** A message to a running Subagent steers it now, or queues until it finishes. */
+	messageMode: "steer" | "queue";
+	/** Named model roles, e.g. { "fast": "provider/cheap-model" }. */
+	models: Record<string, string>;
+	/** Model role or id per agent name; `"*"` sets the default for unnamed agents. */
+	agentModels: Record<string, string>;
+	/** Force every Subagent onto this role or id, ignoring files and per-Task requests. */
+	forceModel?: string;
+	/** Stop a Task that spends more than this many tokens, delivering what it produced. */
+	maxTokensPerTask?: number;
+}
+
+export const DEFAULT_CONFIG: SubagentsConfig = {
+	key: "ctrl+shift+a",
+	concurrency: 4,
+	maxRows: 8,
+	glyphs: DEFAULT_GLYPHS,
+	animation: DEFAULT_ANIMATION,
+	messageMode: "steer",
+	models: {},
+	agentModels: {},
+};
+
+function readStringMap(value: unknown): Record<string, string> {
+	if (typeof value !== "object" || value === null) return {};
+	const result: Record<string, string> = {};
+	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof entry === "string" && entry.trim()) result[key] = entry.trim();
+	}
+	return result;
+}
+
+export type ModelSource = "forced" | "request" | "agent-mapping" | "frontmatter" | "default-mapping" | "inherit";
+
+export interface ModelResolution {
+	/** The model id to pass to the child, or undefined when it inherits the Parent's. */
+	model?: string;
+	/** Which layer decided, so a failure can name it. */
+	source: ModelSource;
+	/** The role as written (e.g. "fast"), for display. */
+	role?: string;
+	/** Set when a requested role is unknown and was ignored. */
+	warning?: string;
+}
+
+/**
+ * Which model a Subagent runs on. Roles keep machine-specific model ids out of
+ * agent files: an agent asks for `fast`, the config decides what fast means.
+ *
+ * Order, matching Claude Code's layering: the Parent's per-Task request, an
+ * explicit config entry for this agent, the agent file, the `*` default, then
+ * inheritance. `inherit` at any layer stops the search.
+ */
+export function resolveModel(
+	agentName: string,
+	agentModel: string | undefined,
+	config: Pick<SubagentsConfig, "models" | "agentModels" | "forceModel">,
+	requested?: string,
+): ModelResolution {
+	const layer = (value: string, source: ModelSource): ModelResolution =>
+		value === "inherit" ? { source: "inherit", role: "inherit" } : { model: config.models[value] ?? value, source, role: value };
+
+	if (config.forceModel) return layer(config.forceModel, "forced");
+
+	if (requested) {
+		if (requested === "inherit") return { source: "inherit", role: "inherit" };
+		if (config.models[requested]) return { model: config.models[requested], source: "request", role: requested };
+		return {
+			source: "inherit",
+			warning: `Unknown model role "${requested}"; ignoring it and falling back to the configured model.`,
+		};
+	}
+
+	const mapped = config.agentModels[agentName];
+	if (mapped) return layer(mapped, "agent-mapping");
+	if (agentModel) return layer(agentModel, "frontmatter");
+	if (config.agentModels["*"]) return layer(config.agentModels["*"], "default-mapping");
+	return { source: "inherit" };
+}
+
+function readAnimation(value: unknown): Animation {
+	if (typeof value !== "object" || value === null) return DEFAULT_ANIMATION;
+	const raw = value as Record<string, unknown>;
+	const frames = Array.isArray(raw.frames)
+		? raw.frames.filter((frame): frame is string => typeof frame === "string" && frame.length > 0)
+		: DEFAULT_ANIMATION.frames;
+	const intervalMs = typeof raw.intervalMs === "number" && raw.intervalMs >= 100 ? Math.floor(raw.intervalMs) : DEFAULT_ANIMATION.intervalMs;
+	return { frames: frames.length > 0 ? frames : DEFAULT_ANIMATION.frames, intervalMs };
+}
+
+function positiveInteger(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+/** Where pi-attach looks for configuration, most specific first. */
+export function configPaths(extensionDir: string, env: NodeJS.ProcessEnv = process.env): string[] {
+	const paths: string[] = [];
+	if (env.PI_ATTACH_CONFIG) paths.push(env.PI_ATTACH_CONFIG);
+	const home = env.HOME ?? env.USERPROFILE;
+	if (home) paths.push(path.join(home, ".pi", "agent", "pi-attach.json"));
+	paths.push(path.join(extensionDir, "config.json"));
+	return paths;
+}
+
+export function loadConfig(extensionDir: string, env: NodeJS.ProcessEnv = process.env): SubagentsConfig {
+	let raw: Record<string, unknown> | undefined;
+	for (const file of configPaths(extensionDir, env)) {
+		try {
+			raw = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
+			break;
+		} catch {
+			// Missing or unreadable file: fall through to the next location.
+		}
+	}
+	if (!raw) return DEFAULT_CONFIG;
+	const glyphs = typeof raw.glyphs === "object" && raw.glyphs !== null ? (raw.glyphs as Record<string, unknown>) : {};
+	const pick = (name: keyof Glyphs): string => {
+		const value = glyphs[name];
+		return typeof value === "string" && value.length > 0 ? value : DEFAULT_GLYPHS[name];
+	};
+
+	return {
+		key: typeof raw.key === "string" && raw.key.trim() ? raw.key.trim() : DEFAULT_CONFIG.key,
+		concurrency: positiveInteger(raw.concurrency, DEFAULT_CONFIG.concurrency),
+		maxRows: positiveInteger(raw.maxRows, DEFAULT_CONFIG.maxRows),
+		glyphs: { queued: pick("queued"), done: pick("done"), failed: pick("failed"), stopped: pick("stopped") },
+		animation: readAnimation(raw.animation),
+		messageMode: raw.messageMode === "queue" ? "queue" : "steer",
+		models: readStringMap(raw.models),
+		agentModels: readStringMap(raw.agentModels),
+		forceModel: typeof raw.forceModel === "string" && raw.forceModel.trim() ? raw.forceModel.trim() : undefined,
+		maxTokensPerTask:
+			typeof (raw.budget as Record<string, unknown> | undefined)?.maxTokensPerTask === "number"
+				? Math.max(1_000, Math.floor((raw.budget as Record<string, number>).maxTokensPerTask))
+				: undefined,
+	};
+}

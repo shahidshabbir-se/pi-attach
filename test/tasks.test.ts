@@ -1,0 +1,401 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { AgentDefinition } from "../src/agents.ts";
+import {
+	TaskRegistry,
+	deliveryText,
+	normaliseName,
+	taskTitle,
+	type ChildEvent,
+	type ChildLauncher,
+	type Delivery,
+	type LaunchRequest,
+	type Task,
+} from "../src/tasks.ts";
+
+const explore: AgentDefinition = {
+	name: "explore",
+	description: "Read-only exploration",
+	extensions: "none",
+	source: "builtin",
+	systemPrompt: "Explore.",
+};
+
+interface Launch {
+	request: LaunchRequest;
+	stopped: boolean;
+	messages: string[];
+	emit(event: ChildEvent): void;
+}
+
+function harness(options: { concurrency?: number; agents?: AgentDefinition[]; model?: string; maxTokens?: number } = {}) {
+	const launches: Launch[] = [];
+	const deliveries: Delivery[] = [];
+	const terminal: Task[] = [];
+	let updates = 0;
+	let counter = 0;
+	let now = 1_000;
+
+	const launcher: ChildLauncher = {
+		launch(request) {
+			const launch: Launch = { request, stopped: false, messages: [], emit: (event) => request.emit(event) };
+			launches.push(launch);
+			return {
+				async steer(message: string) { launch.messages.push(message); },
+				stop() {
+					launch.stopped = true;
+				},
+			};
+		},
+	};
+
+	const known = options.agents ?? [explore];
+	const registry = new TaskRegistry({
+		concurrency: options.concurrency ?? 4,
+		resolveAgent: (name) => known.find((agent) => agent.name === name),
+		launcher,
+		sessionDir: "/tmp/sessions/subagents",
+		cwd: "/work",
+		now: () => now,
+		onUpdate: () => {
+			updates++;
+		},
+		onDelivery: (delivery) => deliveries.push(delivery),
+		...(options.model ? { resolveModel: () => options.model } : {}),
+		...(options.maxTokens ? { maxTokensPerTask: options.maxTokens } : {}),
+		onTerminal: (task) => terminal.push(task as Task),
+		newId: () => `sa-${++counter}`,
+	});
+
+	return {
+		registry,
+		launches,
+		deliveries,
+		terminal,
+		updates: () => updates,
+		advance(ms: number) {
+			now += ms;
+		},
+	};
+}
+
+test("starting one Task launches a child and reports a handle", () => {
+	const h = harness();
+	const result = h.registry.start("explore", "Map the repository layout");
+
+	assert.equal(result.ok, true);
+	assert.equal(result.task?.id, "sa-1");
+	assert.equal(result.task?.state, "running");
+	assert.equal(result.task?.title, "Map the repository layout");
+	assert.equal(h.launches.length, 1);
+	assert.equal(h.launches[0]?.request.agent.name, "explore");
+	assert.equal(h.launches[0]?.request.task.prompt, "Map the repository layout");
+	assert.equal(h.launches[0]?.request.sessionDir, "/tmp/sessions/subagents");
+	assert.equal(h.launches[0]?.request.cwd, "/work");
+});
+
+test("an unknown agent fails without launching or delivering", () => {
+	const h = harness();
+	const result = h.registry.start("nope", "anything");
+
+	assert.equal(result.ok, false);
+	assert.match(result.error ?? "", /Unknown agent "nope"/);
+	assert.equal(h.launches.length, 0);
+	assert.equal(h.deliveries.length, 0);
+});
+
+test("an empty prompt is rejected", () => {
+	const h = harness();
+	assert.equal(h.registry.start("explore", "   ").ok, false);
+	assert.equal(h.launches.length, 0);
+});
+
+test("a settled Task delivers its answer and handle exactly once", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "Find the RPC client").task!;
+
+	h.launches[0]?.emit({ kind: "settled", answer: "It lives in modes/rpc.", usage: { turns: 2 } });
+
+	assert.equal(h.registry.get(task.id)?.state, "done");
+	assert.equal(h.deliveries.length, 1);
+	const delivery = h.deliveries[0]!;
+	assert.equal(delivery.taskId, task.id);
+	assert.match(delivery.content, /It lives in modes\/rpc\./);
+	assert.match(delivery.content, new RegExp(`Handle: ${task.id}`));
+	assert.deepEqual(delivery.usage, { turns: 2 });
+	assert.doesNotMatch(delivery.content, /turns|cost|tokens/);
+
+	h.launches[0]?.emit({ kind: "settled", answer: "again" });
+	assert.equal(h.deliveries.length, 1);
+	assert.equal(h.terminal.length, 1);
+});
+
+test("a failed Task delivers the error and whatever it produced", () => {
+	const h = harness();
+	h.registry.start("explore", "Read the docs");
+	h.launches[0]?.emit({ kind: "transcript", item: { kind: "assistant", text: "Found three files." } });
+	h.launches[0]?.emit({ kind: "failed", error: "provider timed out" });
+
+	const delivery = h.deliveries[0]!;
+	assert.equal(delivery.state, "failed");
+	assert.match(delivery.content, /provider timed out/);
+	assert.match(delivery.content, /Found three files\./);
+});
+
+test("tasks beyond the concurrency limit queue and start in order", () => {
+	const h = harness({ concurrency: 1 });
+	h.registry.start("explore", "first");
+	const second = h.registry.start("explore", "second").task!;
+
+	assert.equal(h.launches.length, 1);
+	assert.equal(h.registry.get(second.id)?.state, "queued");
+
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+
+	assert.equal(h.launches.length, 2);
+	assert.equal(h.launches[1]?.request.task.id, second.id);
+	assert.equal(h.registry.get(second.id)?.state, "running");
+});
+
+test("resuming a finished Task continues its session with the new message", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "first").task!;
+	h.launches[0]?.emit({ kind: "started", sessionFile: "/sessions/child.jsonl" });
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+
+	const resumed = h.registry.resume(task.id, "now check the tests");
+	assert.equal(resumed.ok, true);
+	assert.equal(h.launches.length, 2);
+	assert.equal(h.launches[1]?.request.resumeSessionFile, "/sessions/child.jsonl");
+	assert.equal(h.launches[1]?.request.task.prompt, "now check the tests");
+	assert.equal(h.registry.get(task.id)?.state, "running");
+	assert.equal(h.registry.get(task.id)?.transcript.at(-1)?.text, "now check the tests");
+});
+
+test("resume refuses live Tasks and Tasks without a transcript", () => {
+	const h = harness();
+	const running = h.registry.start("explore", "first").task!;
+	assert.equal(h.registry.resume(running.id, "again").ok, false);
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+	assert.match(h.registry.resume(running.id, "again").error ?? "", /no saved transcript/);
+});
+
+test("stopping a running Task stops the child and delivers the partial output once", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "Look around").task!;
+	h.launches[0]?.emit({ kind: "transcript", item: { kind: "assistant", text: "Halfway there." } });
+
+	assert.equal(h.registry.stop(task.id), true);
+	assert.equal(h.launches[0]?.stopped, true);
+	assert.equal(h.registry.get(task.id)?.state, "stopped");
+	assert.equal(h.deliveries.length, 1);
+	assert.equal(h.deliveries[0]?.state, "stopped");
+	assert.match(h.deliveries[0]?.content ?? "", /Halfway there\./);
+
+	h.launches[0]?.emit({ kind: "settled", answer: "late arrival" });
+	assert.equal(h.deliveries.length, 1);
+	assert.equal(h.registry.get(task.id)?.state, "stopped");
+});
+
+test("a user can steer a running Task without messaging the Parent", async () => {
+	const h = harness();
+	const task = h.registry.start("explore", "Look around").task!;
+	await h.registry.steer(task.id, "Check the tests too");
+	assert.deepEqual(h.launches[0]?.messages, ["Check the tests too"]);
+	assert.equal(h.registry.get(task.id)?.transcript.at(-1)?.text, "Check the tests too");
+	assert.equal(h.deliveries.length, 0);
+});
+
+test("steering rejects empty, queued, and finished Tasks", async () => {
+	const h = harness({ concurrency: 1 });
+	const running = h.registry.start("explore", "first").task!;
+	const queued = h.registry.start("explore", "second").task!;
+	await assert.rejects(h.registry.steer(running.id, "  "), /empty/i);
+	await assert.rejects(h.registry.steer(queued.id, "hello"), /running/i);
+	h.registry.stop(running.id);
+	await assert.rejects(h.registry.steer(running.id, "hello"), /running/i);
+});
+
+test("stopping a queued Task never launches it", () => {
+	const h = harness({ concurrency: 1 });
+	h.registry.start("explore", "first");
+	const queued = h.registry.start("explore", "second").task!;
+
+	assert.equal(h.registry.stop(queued.id), true);
+	assert.equal(h.registry.get(queued.id)?.state, "stopped");
+	assert.equal(h.launches.length, 1);
+	assert.equal(h.deliveries.length, 1);
+
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+	assert.equal(h.launches.length, 1);
+});
+
+test("stopping an already finished Task is a no-op", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "once").task!;
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+	assert.equal(h.registry.stop(task.id), false);
+	assert.equal(h.deliveries.length, 1);
+});
+
+test("shutdown stops running children and never starts queued ones", () => {
+	const h = harness({ concurrency: 1 });
+	const first = h.registry.start("explore", "first").task!;
+	h.registry.start("explore", "second");
+
+	h.registry.shutdown();
+
+	assert.equal(h.launches[0]?.stopped, true);
+	assert.equal(h.registry.get(first.id)?.stopRequested, true);
+	assert.equal(h.launches.length, 1);
+	assert.equal(h.deliveries.length, 0);
+});
+
+test("the list always starts with the Parent", () => {
+	const h = harness();
+	h.registry.start("explore", "one");
+	const rows = h.registry.rows();
+	assert.equal(rows[0]?.kind, "main");
+	assert.equal(rows.length, 2);
+});
+
+test("assistant output streams into one transcript entry and final text replaces deltas", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "trace").task!;
+	h.launches[0]?.emit({ kind: "assistantDelta", blockId: "turn-1:0", delta: "Hello " });
+	h.launches[0]?.emit({ kind: "assistantDelta", blockId: "turn-1:0", delta: "world" });
+	assert.equal(h.registry.get(task.id)?.transcript.at(-1)?.text, "Hello world");
+	h.launches[0]?.emit({ kind: "assistantFinal", blockId: "turn-1:0", text: "Hello world!" });
+	assert.equal(h.registry.get(task.id)?.transcript.filter(x => x.kind === "assistant").length, 1);
+	assert.equal(h.registry.get(task.id)?.transcript.at(-1)?.text, "Hello world!");
+});
+
+test("activity and transcript track the child's events", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "trace").task!;
+
+	h.launches[0]?.emit({ kind: "started", sessionFile: "/tmp/child.jsonl" });
+	h.launches[0]?.emit({
+		kind: "transcript",
+		item: { kind: "tool", text: "read a.ts", status: "running", toolCallId: "c1", toolName: "read", toolArgs: { path: "src/deep/a.ts" } },
+	});
+	assert.equal(h.registry.get(task.id)?.activity, "read a.ts");
+
+	h.launches[0]?.emit({ kind: "toolEnd", toolCallId: "c1", status: "ok" });
+	assert.equal(h.registry.get(task.id)?.transcript[1]?.status, "ok");
+	assert.equal(h.registry.get(task.id)?.sessionFile, "/tmp/child.jsonl");
+});
+
+test("long answers are capped with a truncation notice", () => {
+	const h = harness();
+	h.registry.start("explore", "dump");
+	const huge = Array.from({ length: 4000 }, (_, index) => `line ${index}`).join("\n");
+	h.launches[0]?.emit({ kind: "settled", answer: huge });
+
+	const content = h.deliveries[0]?.content ?? "";
+	assert.match(content, /Output truncated/);
+	assert.ok(content.length < huge.length);
+});
+
+test("titles come from the first non-empty line and are shortened", () => {
+	assert.equal(taskTitle("\n\n  Map   the repo \nrest"), "Map the repo");
+	assert.match(taskTitle("x".repeat(120)), /^x{47}…$/);
+	assert.equal(taskTitle("Map the extension internals."), "Map the extension internals");
+	assert.equal(taskTitle("  "), "Untitled task");
+});
+
+test("deliveryText marks each outcome", () => {
+	const base: Task = {
+		id: "sa-9",
+		agent: "explore",
+		title: "t",
+		prompt: "p",
+		state: "done",
+		createdAt: 0,
+		transcript: [],
+	};
+	assert.match(deliveryText({ ...base, state: "done", answer: "hi" }), /finished/);
+	assert.match(deliveryText({ ...base, state: "failed", error: "boom" }), /failed/);
+	assert.match(deliveryText({ ...base, state: "stopped", partial: "partial" }), /stopped/);
+});
+
+test("a provided name labels the Task and falls back to the prompt", () => {
+	const h = harness();
+	const named = h.registry.start("explore", "Inspect the directory /home/shahid/.pi/docs.", "Inspect ADR files").task!;
+	assert.equal(named.name, "Inspect ADR files");
+	const unnamed = h.registry.start("explore", "Map the repository.").task!;
+	assert.equal(unnamed.name, "Map the repository", "trailing punctuation is dropped");
+});
+
+test("names are single-line, trimmed and capped", () => {
+	assert.equal(normaliseName("  Inspect   ADR files.  "), "Inspect ADR files");
+	assert.equal(normaliseName(""), undefined);
+	assert.equal(normaliseName("x".repeat(80))?.length, 48);
+});
+
+test("streamed usage reaches the Task so rows can show tokens", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "trace").task!;
+	h.launches[0]?.emit({ kind: "usage", usage: { inputTokens: 9_000, outputTokens: 700 } });
+	assert.deepEqual(h.registry.get(task.id)?.usage, { inputTokens: 9_000, outputTokens: 700 });
+	h.launches[0]?.emit({ kind: "usage", usage: { inputTokens: 10_000 } });
+	assert.equal(h.registry.get(task.id)?.usage?.outputTokens, 700, "later partial usage does not erase earlier fields");
+});
+
+test("token totals only grow, even when smaller per-response usage arrives", () => {
+	const h = harness();
+	const task = h.registry.start("explore", "trace").task!;
+	h.launches[0]?.emit({ kind: "usage", usage: { inputTokens: 9_000, outputTokens: 700 } });
+	h.launches[0]?.emit({ kind: "usage", usage: { inputTokens: 120, outputTokens: 30 } });
+	assert.deepEqual(h.registry.get(task.id)?.usage, {
+		turns: undefined,
+		inputTokens: 9_000,
+		outputTokens: 700,
+		costUsd: undefined,
+		contextPercent: undefined,
+		model: undefined,
+	});
+	h.launches[0]?.emit({ kind: "settled", answer: "done", usage: { inputTokens: 9_500, outputTokens: 800 } });
+	assert.equal(h.registry.get(task.id)?.usage?.inputTokens, 9_500);
+});
+
+test("finished Tasks leave the Agent List but stay reachable", () => {
+	const h = harness();
+	const done = h.registry.start("explore", "first").task!;
+	const running = h.registry.start("explore", "second").task!;
+	h.registry.stop(done.id);
+
+	assert.deepEqual(
+		h.registry.rows().map((row) => (row.kind === "task" ? row.task.id : "main")),
+		["main", running.id],
+	);
+	assert.deepEqual(h.registry.all().map((task) => task.id).sort(), [done.id, running.id].sort(), "both are still known");
+});
+
+test("pruning forgets the oldest finished Tasks only", () => {
+	const h = harness();
+	for (let index = 0; index < 5; index++) {
+		const task = h.registry.start("explore", `task ${index}`).task!;
+		h.registry.stop(task.id);
+		h.advance(1_000);
+	}
+	assert.equal(h.registry.pruneFinished(2), true);
+	assert.equal(h.registry.all().length, 2);
+	assert.match(h.registry.all()[0]?.title ?? "", /task 3|task 4/);
+});
+
+test("a Task records the model it was launched with", () => {
+	const h = harness({ model: "cliproxyapi/small" });
+	const task = h.registry.start("explore", "first").task!;
+	assert.equal(task.model, "cliproxyapi/small");
+	assert.equal(h.launches[0]?.request.model, "cliproxyapi/small");
+});
+
+test("a Task over its token budget is stopped with an explanation", () => {
+	const h = harness({ maxTokens: 5_000 });
+	const task = h.registry.start("explore", "first").task!;
+	h.launches[0]?.emit({ kind: "usage", usage: { inputTokens: 4_800, outputTokens: 300 } });
+	assert.equal(h.launches[0]?.stopped, true);
+	assert.equal(h.registry.get(task.id)?.state, "stopped");
+	assert.match(h.deliveries[0]?.content ?? "", /token budget of 5,000 exceeded \(5,100 spent\)/);
+});

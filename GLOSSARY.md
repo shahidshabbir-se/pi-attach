@@ -1,0 +1,61 @@
+# Subagents
+
+A Pi extension that lets the parent agent delegate work to **Subagents** and lets the human move between their live transcripts inside Pi's own TUI.
+
+## Language
+
+**Subagent**:
+A Pi process with its own context window, spawned by a **Parent** through the `task` tool.
+_Avoid_: child session, worker, agent instance, teammate
+
+**Task**:
+One delegation of one prompt to one **Subagent**. A Task produces exactly one **Delivery**.
+_Avoid_: job, spawn, invocation
+
+**Parent**:
+The Pi session that called `task`. There is only ever one Parent per Task.
+_Avoid_: main, orchestrator, host
+
+**Attach**:
+Viewing a **Subagent**'s transcript from the **Agent List**. Select **main** in the list to return to the **Parent**. Attaching never stops the Subagent. A running Subagent can receive an instruction from its view.
+_Avoid_: focus, switch to, open, drill in
+
+**Handle**:
+The name the Parent receives when a **Task** starts, used to correlate the later **Delivery** with the call that caused it.
+_Avoid_: id, token, ref
+
+**Delivery**:
+The finished **Task**'s final answer arriving in the **Parent** as a queued follow-up message. Usage stays out of it.
+_Avoid_: result callback, callback, notification
+
+**Agent List**:
+The region listing the **Parent** and every **live** Task, with selection, status and elapsed time. It sits below the editor and is absent while nothing is running — a finished Task keeps its row only while it is being viewed.
+_Avoid_: agent bar, fleet view, switcher, panel, task list
+
+**Name**:
+The short Title Case phrase that labels a **Task** in the **Agent List**, the launch card and its **Delivery**, such as "List ADR files in docs". The **Parent** supplies it when it delegates; without one it falls back to the delegated prompt.
+_Avoid_: title, label, description, subject
+
+**Activity**:
+The short phrase describing what a running **Subagent** is doing right now, such as `read tasks.ts` or `bash ls -la`. It appears as the live line in the **Subagent view**; the **Agent List** shows the **Name** instead so rows do not flap.
+_Avoid_: status text, progress, spinner label
+
+**Subagent view**:
+The conversation shown while **Attached**: the delegated prompt labelled "From main", the **Subagent**'s Markdown, its tool cards, and its own usage. It replaces the **Parent**'s conversation in place, keeping the editor and the **Agent List**.
+_Avoid_: overlay, popup, panel
+
+**Model role**:
+A name such as `fast` or `deep` that an agent or a **Task** asks for, which `config.json` maps to a provider model id. Keeps machine-specific ids out of agent files.
+_Avoid_: alias, tier, model profile
+
+**Resume**:
+Continuing a finished **Subagent** in its own child session with a new message, so it keeps everything it already learned. Available by typing in its view.
+_Avoid_: restart, reopen, continue
+
+**Budget**:
+The optional per-**Task** token ceiling that stops a runaway **Subagent** and delivers what it produced, with the reason.
+_Avoid_: limit, quota, cap
+
+## Not in this context
+
+**Pane**, **tab**, **window**, **popup**: the extension never asks a terminal multiplexer to create one. Views are drawn by Pi.

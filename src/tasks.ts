@@ -1,0 +1,507 @@
+import type { AgentDefinition } from "./agents.ts";
+import { capForModel } from "./limits.ts";
+import { formatActivity } from "./render.ts";
+
+export type TaskState = "queued" | "running" | "done" | "failed" | "stopped";
+export type TerminalState = Extract<TaskState, "done" | "failed" | "stopped">;
+
+export interface Usage {
+	turns?: number;
+	inputTokens?: number;
+	outputTokens?: number;
+	costUsd?: number;
+	contextPercent?: number;
+	model?: string;
+}
+
+export interface TranscriptItem {
+	kind: "prompt" | "steering" | "assistant" | "tool" | "note";
+	text: string;
+	status?: "running" | "ok" | "error";
+	/** Set while a tool call is in flight so its later end event can update the same row. */
+	toolCallId?: string;
+	/** Correlates live text deltas with their final content block. */
+	blockId?: string;
+	toolName?: string;
+	toolArgs?: unknown;
+	toolResult?: { content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>; details?: unknown; isError: boolean; durationMs?: number };
+	toolPartial?: boolean;
+}
+
+export interface Task {
+	/** The Handle the Parent receives; stable for the life of the Task. */
+	id: string;
+	agent: string;
+	/** Short human name for the Task, e.g. "Inspect ADR Files". */
+	name: string;
+	title: string;
+	prompt: string;
+	state: TaskState;
+	createdAt: number;
+	startedAt?: number;
+	endedAt?: number;
+	/** One-line description of what the Subagent is doing now. */
+	activity?: string;
+	transcript: TranscriptItem[];
+	answer?: string;
+	error?: string;
+	partial?: string;
+	sessionFile?: string;
+	usage?: Usage;
+	/** True after a stop was requested, so late child events are ignored. */
+	/** Set while a resumed child is starting, so the launcher continues that session. */
+	resumeFrom?: string;
+	/** The model this Task runs on, for display. */
+	model?: string;
+	/** Model role the Parent asked for, kept until the Task is launched. */
+	requestedModel?: string;
+	stopRequested?: boolean;
+	/** Set by replay when the recorded transcript file is gone. */
+	transcriptMissing?: boolean;
+}
+
+export type ChildEvent =
+	| { kind: "started"; sessionFile?: string }
+	| { kind: "transcript"; item: TranscriptItem }
+	| { kind: "assistantDelta"; blockId: string; delta: string }
+	| { kind: "assistantFinal"; blockId: string; text: string }
+	| { kind: "toolUpdate"; toolCallId: string; result: NonNullable<TranscriptItem["toolResult"]>; partial: boolean }
+	| { kind: "toolEnd"; toolCallId: string; status: "ok" | "error"; result?: TranscriptItem["toolResult"] }
+	| { kind: "activity"; text: string }
+	| { kind: "usage"; usage: Usage }
+	| { kind: "settled"; answer: string; usage?: Usage }
+	| { kind: "failed"; error: string; partial?: string };
+
+export interface LaunchRequest {
+	task: Readonly<Task>;
+	agent: AgentDefinition;
+	/** Continue this child session instead of starting a new one. */
+	resumeSessionFile?: string;
+	/** Resolved model for the child; undefined inherits the Parent's. */
+	model?: string;
+	sessionDir: string;
+	cwd: string;
+	emit(event: ChildEvent): void;
+}
+
+export interface LaunchHandle {
+	/** Send an instruction to the active child run, steering or queueing it. */
+	steer?(message: string, mode?: "steer" | "queue"): Promise<void>;
+	/** Stop the child. The launcher may escalate, but must not emit further events afterwards. */
+	stop(): void;
+}
+
+export interface ChildLauncher {
+	launch(request: LaunchRequest): LaunchHandle;
+}
+
+export interface Delivery {
+	taskId: string;
+	agent: string;
+	name: string;
+	title: string;
+	state: TerminalState;
+	/** Model-facing text: the answer, or diagnostics plus partial output. */
+	content: string;
+	/** Shown in the UI only; never part of `content`. */
+	usage?: Usage;
+	/** Wall-clock duration, for the Parent transcript's one-line notice. */
+	elapsedMs?: number;
+}
+
+export interface TaskRegistryOptions {
+	concurrency: number;
+	resolveAgent(name: string): AgentDefinition | undefined;
+	launcher: ChildLauncher;
+	/** How a message to a running Subagent is delivered. */
+	messageMode?: "steer" | "queue";
+	/** Model resolution, so a Task records and runs on its intended model. */
+	resolveModel?(agent: AgentDefinition, requested?: string): string | undefined;
+	/** Stop a Task that spends more than this many tokens. */
+	maxTokensPerTask?: number;
+	/** Directory the Subagent's session file is written to. */
+	sessionDir: string;
+	cwd: string;
+	now?: () => number;
+	/** Called whenever a Task's state or transcript changes, so the UI can repaint. */
+	onUpdate?: () => void;
+	onDelivery?: (delivery: Delivery) => void;
+	/** Called when a Task reaches a terminal state, so the outcome can be persisted. */
+	onTerminal?: (task: Readonly<Task>) => void;
+	newId?: () => string;
+}
+
+export interface StartResult {
+	ok: boolean;
+	task?: Readonly<Task>;
+	error?: string;
+}
+
+/** A short, human-readable title from the delegated prompt. */
+export function taskTitle(prompt: string): string {
+	const firstLine = prompt.split("\n").find((line) => line.trim().length > 0)?.trim() ?? "";
+	const collapsed = firstLine.replace(/\s+/g, " ");
+	const trimmed = collapsed.replace(/[.:;,\s]+$/, "");
+	if (trimmed.length <= 48) return trimmed || "Untitled task";
+	return `${trimmed.slice(0, 47).trimEnd()}…`;
+}
+
+/** The model-facing text of a finished, failed, or stopped Task. */
+export function deliveryText(task: Task): string {
+	const header = `Subagent "${task.agent}" ${outcomeWord(task.state)}. Handle: ${task.id}`;
+	const lines = [header, `Task: ${task.title}`];
+
+	if (task.state === "failed") {
+		lines.push(`Error: ${task.error ?? "unknown failure"}`);
+		const partial = task.partial?.trim();
+		if (partial) lines.push("", "Partial output:", partial);
+	} else {
+		const answer = (task.answer ?? task.partial ?? "").trim();
+		lines.push("", answer || "(no output)");
+	}
+
+	return capForModel(lines.join("\n")).text;
+}
+
+function outcomeWord(state: TaskState): string {
+	if (state === "done") return "finished";
+	if (state === "failed") return "failed";
+	if (state === "stopped") return "was stopped";
+	if (state === "queued") return "is queued";
+	return "is running";
+}
+
+/**
+ * Owns every Task's lifecycle: admission, concurrency, events, cancellation,
+ * Delivery, and retention. Everything the UI shows is derived from here.
+ */
+export class TaskRegistry {
+	private readonly tasks = new Map<string, Task>();
+	private readonly handles = new Map<string, LaunchHandle>();
+	private readonly options: TaskRegistryOptions;
+	private readonly now: () => number;
+
+	constructor(options: TaskRegistryOptions) {
+		this.options = options;
+		this.now = options.now ?? (() => Date.now());
+	}
+
+	/** Admit a Task. Starts it when a slot is free, otherwise queues it. */
+	start(agentName: string, prompt: string, name?: string, requestedModel?: string): StartResult {
+		const agent = this.options.resolveAgent(agentName);
+		if (!agent) {
+			return { ok: false, error: `Unknown agent "${agentName}". Check the configured agent definitions.` };
+		}
+		if (!prompt.trim()) return { ok: false, error: "The prompt is empty." };
+
+		const id = (this.options.newId ?? defaultId)();
+		const task: Task = {
+			id,
+			agent: agent.name,
+			name: normaliseName(name) ?? taskTitle(prompt),
+			title: taskTitle(prompt),
+			prompt,
+			state: "queued",
+			createdAt: this.now(),
+			transcript: [{ kind: "prompt", text: prompt }],
+		};
+		this.tasks.set(id, task);
+		this.pump();
+		return { ok: true, task: snapshot(task) };
+	}
+
+	async steer(id: string, message: string): Promise<void> {
+		if (!message.trim()) throw new Error("Message is empty.");
+		const task = this.tasks.get(id);
+		const handle = this.handles.get(id);
+		if (!task || task.state !== "running" || !handle?.steer) throw new Error("This Subagent is not running or cannot receive messages.");
+		await handle.steer(message, this.options.messageMode ?? "steer");
+		task.transcript.push({ kind: "steering", text: message });
+		this.options.onUpdate?.();
+	}
+
+	/**
+	 * Continue a finished Task in its own child session. Pi restores that
+	 * session's context, so the Subagent keeps everything it learned.
+	 */
+	resume(id: string, message: string): StartResult {
+		const task = this.tasks.get(id);
+		if (!task) return { ok: false, error: "That Task is gone." };
+		if (task.state === "running" || task.state === "queued") return { ok: false, error: "That Subagent is already running." };
+		if (!task.sessionFile) return { ok: false, error: "That Subagent has no saved transcript to resume." };
+		if (!message.trim()) return { ok: false, error: "The message is empty." };
+
+		task.transcript.push({ kind: "steering", text: message });
+		task.state = "queued";
+		task.prompt = message;
+		task.answer = undefined;
+		task.error = undefined;
+		task.partial = undefined;
+		task.endedAt = undefined;
+		task.resumeFrom = task.sessionFile;
+		this.pump();
+		return { ok: true, task: snapshot(task) };
+	}
+
+	stop(id: string, reason?: string): boolean {
+		const task = this.tasks.get(id);
+		if (!task) return false;
+		if (task.state === "done" || task.state === "failed" || task.state === "stopped") return false;
+
+		task.stopRequested = true;
+		const output = this.partialOutput(task);
+		task.partial = reason ? `${output}${output ? "\n\n" : ""}[${reason}]` : output;
+		const handle = this.handles.get(id);
+		this.handles.delete(id);
+		handle?.stop();
+
+		this.settle(task, "stopped");
+		this.pump();
+		return true;
+	}
+
+	/**
+	 * Forget old finished Tasks, keeping the newest for /agents. Running and
+	 * queued Tasks are unaffected.
+	 */
+	pruneFinished(keep = 20): boolean {
+		const finished = this.all()
+			.filter((task) => task.state !== "running" && task.state !== "queued")
+			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
+		let removed = false;
+		for (const task of finished.slice(keep)) {
+			this.tasks.delete(task.id);
+			removed = true;
+		}
+		return removed;
+	}
+
+	shutdown(): void {
+		for (const [id, task] of this.tasks) {
+			if (task.state === "running") {
+				task.stopRequested = true;
+				const handle = this.handles.get(id);
+				this.handles.delete(id);
+				handle?.stop();
+			}
+			if (task.state === "queued") task.state = "stopped";
+		}
+		this.handles.clear();
+	}
+
+	all(): Task[] {
+		return Array.from(this.tasks.values());
+	}
+
+	/** Rebuild from recorded history without delivering anything. */
+	adopt(tasks: Task[]): void {
+		this.tasks.clear();
+		this.handles.clear();
+		for (const task of tasks) this.tasks.set(task.id, task);
+		this.options.onUpdate?.();
+	}
+
+	get(id: string): Task | undefined {
+		return this.tasks.get(id);
+	}
+
+	active(): Task[] {
+		return this.all().filter((task) => task.state === "running" || task.state === "queued");
+	}
+
+	/**
+	 * Rows for the Agent List: the Parent, then the Tasks that are still live.
+	 * Finished Tasks leave the list, as they do in Claude; /agents reaches them.
+	 */
+	rows(): Array<{ kind: "main" } | { kind: "task"; task: Task }> {
+		return [{ kind: "main" }, ...this.active().map((task) => ({ kind: "task" as const, task }))];
+	}
+
+	private pump(): void {
+		for (const task of this.tasks.values()) {
+			if (task.state !== "queued") continue;
+			if (this.runningCount() >= this.options.concurrency) return;
+			this.launch(task);
+		}
+	}
+
+	private runningCount(): number {
+		let count = 0;
+		for (const task of this.tasks.values()) if (task.state === "running") count++;
+		return count;
+	}
+
+	private launch(task: Task): void {
+		const agent = this.options.resolveAgent(task.agent);
+		if (!agent) {
+			task.error = `Unknown agent "${task.agent}".`;
+			this.settle(task, "failed");
+			return;
+		}
+
+		task.state = "running";
+		task.startedAt = this.now();
+		task.model = this.options.resolveModel?.(agent, task.requestedModel);
+		this.options.onUpdate?.();
+
+		try {
+			const handle = this.options.launcher.launch({
+				task: snapshot(task),
+				agent,
+				sessionDir: this.options.sessionDir,
+				cwd: this.options.cwd,
+				resumeSessionFile: task.resumeFrom,
+				model: task.model,
+				emit: (event) => this.apply(task, event),
+			});
+			if (task.state === "running") this.handles.set(task.id, handle);
+		} catch (error) {
+			task.error = error instanceof Error ? error.message : String(error);
+			this.settle(task, "failed");
+		}
+	}
+
+	private apply(task: Task, event: ChildEvent): void {
+		if (task.stopRequested) return;
+		if (task.state !== "running") return;
+
+		switch (event.kind) {
+			case "started":
+				if (event.sessionFile) task.sessionFile = event.sessionFile;
+				break;
+			case "transcript":
+				task.transcript.push(event.item);
+				if (event.item.kind === "tool" && event.item.status === "running") {
+					task.activity = formatActivity(event.item.toolName ?? "tool", event.item.toolArgs);
+				}
+				if (event.item.kind === "assistant") task.activity = "writing";
+				break;
+			case "assistantDelta": {
+				let item = task.transcript.find((entry) => entry.blockId === event.blockId);
+				if (!item) {
+					item = { kind: "assistant", text: "", blockId: event.blockId };
+					task.transcript.push(item);
+				}
+				item.text += event.delta;
+				task.activity = "writing";
+				break;
+			}
+			case "assistantFinal": {
+				let item = task.transcript.find((entry) => entry.blockId === event.blockId);
+				if (!item && event.text.trim()) {
+					item = { kind: "assistant", text: "", blockId: event.blockId };
+					task.transcript.push(item);
+				}
+				if (item) item.text = event.text;
+				break;
+			}
+			case "toolUpdate": {
+				const item = task.transcript.find((entry) => entry.toolCallId === event.toolCallId);
+				if (item) { item.toolResult = event.result; item.toolPartial = event.partial; }
+				break;
+			}
+			case "toolEnd": {
+				const item = task.transcript.find((entry) => entry.toolCallId === event.toolCallId);
+				if (item) {
+					item.status = event.status;
+					item.toolResult = event.result ?? item.toolResult;
+					item.toolPartial = false;
+				}
+				break;
+			}
+			case "activity":
+				task.activity = event.text;
+				break;
+			case "usage": {
+				task.usage = mergeUsage(task.usage, event.usage);
+				if (task.model) task.usage = { ...task.usage, model: task.model };
+				const budget = this.options.maxTokensPerTask;
+				const tokens = (task.usage?.inputTokens ?? 0) + (task.usage?.outputTokens ?? 0);
+				if (budget !== undefined && tokens > budget) {
+					this.stop(task.id, `token budget of ${budget.toLocaleString()} exceeded (${tokens.toLocaleString()} spent)`);
+					return;
+				}
+				break;
+			}
+			case "settled":
+				task.answer = event.answer;
+				task.usage = mergeUsage(task.usage, event.usage);
+				this.settle(task, "done");
+				return;
+			case "failed":
+				task.error = event.error;
+				task.partial = event.partial ?? this.partialOutput(task);
+				this.settle(task, "failed");
+				return;
+		}
+		this.options.onUpdate?.();
+	}
+
+	private partialOutput(task: Task): string {
+		return task.transcript
+			.filter((item) => item.kind === "assistant")
+			.map((item) => item.text)
+			.join("\n\n")
+			.trim();
+	}
+
+	private settle(task: Task, state: TerminalState): void {
+		task.state = state;
+		task.endedAt = this.now();
+		task.activity = undefined;
+		this.handles.delete(task.id);
+		this.options.onUpdate?.();
+		this.pruneFinished();
+		this.options.onTerminal?.(snapshot(task));
+		this.options.onDelivery?.({
+			taskId: task.id,
+			agent: task.agent,
+			name: task.name,
+			title: task.title,
+			state,
+			content: deliveryText(task),
+			usage: task.usage,
+			elapsedMs: task.startedAt && task.endedAt ? task.endedAt - task.startedAt : undefined,
+		});
+		this.pump();
+	}
+}
+
+function snapshot(task: Task): Readonly<Task> {
+	return { ...task, transcript: task.transcript.map((item) => ({ ...item })) };
+}
+
+/** A provided Task name: trimmed, single-line, without trailing punctuation. */
+export function normaliseName(name: string | undefined): string | undefined {
+	if (!name) return undefined;
+	const collapsed = name.replace(/\s+/g, " ").trim().replace(/[.:;,]+$/, "");
+	if (!collapsed) return undefined;
+	return collapsed.length <= 48 ? collapsed : `${collapsed.slice(0, 47).trimEnd()}…`;
+}
+
+/**
+ * Usage arrives from two places: cumulative session stats and per-response
+ * stream updates. Merging by maximum means the numbers only ever grow, instead
+ * of dropping when a smaller per-response figure lands after a session total.
+ */
+export function mergeUsage(base: Usage | undefined, next: Usage | undefined): Usage | undefined {
+	if (!base) return next;
+	if (!next) return base;
+	const pick = (a?: number, b?: number) => {
+		if (a === undefined) return b;
+		if (b === undefined) return a;
+		return Math.max(a, b);
+	};
+	return {
+		turns: pick(base.turns, next.turns),
+		inputTokens: pick(base.inputTokens, next.inputTokens),
+		outputTokens: pick(base.outputTokens, next.outputTokens),
+		costUsd: pick(base.costUsd, next.costUsd),
+		contextPercent: pick(base.contextPercent, next.contextPercent),
+		model: next.model ?? base.model,
+	};
+}
+
+function defaultId(): string {
+	return `sa-${Math.random().toString(36).slice(2, 8)}`;
+}

@@ -1,0 +1,877 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { CustomEditor, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Key, Markdown, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { BUILTIN_AGENTS, discoverAgents, formatRoster, type AgentDefinition } from "./src/agents.ts";
+import { loadConfig, resolveModel } from "./src/config.ts";
+import { isKeyRelease } from "./src/keys.ts";
+import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
+import { replayTasks } from "./src/replay.ts";
+import { createScreenSwap } from "./src/screen-swap.ts";
+import { agentLabel, agentListLayout, agentListLines, pickerLine, attachedLines, deliveryHeadline, launchLine, stateGlyph, usageLine, type RenderEnv } from "./src/render.ts";
+import { TaskRegistry, taskTitle, type Delivery, type Task, type TaskState } from "./src/tasks.ts";
+
+const WIDGET_KEY = "subagents";
+const RESULT_MESSAGE = "subagent";
+const TASK_ENTRY = "subagents-task";
+/** A render slot that draws nothing, used where a card would only repeat its call line. */
+const EMPTY_COMPONENT: Component = { render: () => [], invalidate() {} };
+
+interface TaskDetails {
+	handle: string;
+	agent: string;
+	name?: string;
+	title: string;
+	prompt: string;
+	state: string;
+	sessionFile?: string;
+}
+
+interface ThemeLike {
+	fg(color: never, text: string): string;
+	bold(text: string): string;
+	bg(color: never, text: string): string;
+}
+
+const extensionDir = (() => {
+	try {
+		return path.dirname(fileURLToPath(import.meta.url));
+	} catch {
+		return process.cwd();
+	}
+})();
+
+function baseRenderEnv(theme: unknown): RenderEnv {
+	const t = theme as ThemeLike;
+	return {
+		style: {
+			fg: (token, text) => t.fg(token as never, text),
+			bold: (text) => t.bold(text),
+			bg: (token, text) => t.bg(token as never, text),
+		},
+		fit: (text, width) => truncateToWidth(text, width),
+		wrap: (text, width) => wrapTextWithAnsi(text, width),
+		markdown: (text, width) => new Markdown(text, 0, 0, getMarkdownTheme()).render(width),
+		measure: visibleWidth,
+	};
+}
+
+export default function (pi: ExtensionAPI) {
+	// Guardrails still load in children, but nested Tasks are out of scope for v1.
+	if (process.env.PI_SUBAGENT_CHILD === "1") return;
+	const config = loadConfig(extensionDir);
+	/** Pi insets transcript content by the outputPad setting; the child view must do the same. */
+	const outputPad = () => (pi.getSettings().outputPad === 0 ? 0 : 1);
+	const renderEnv = (theme: unknown): RenderEnv => baseRenderEnv(theme);
+
+	let registry: TaskRegistry | undefined;
+	let lastContext: ExtensionContext | undefined;
+	let unsubscribeInput: (() => void) | undefined;
+	let navMode = false;
+	let activeTaskId: string | undefined;
+	let parentDraft = "";
+	let restoreEditor: (() => void) | undefined;
+	const childDrafts = new Map<string, string>();
+	let screenSwap: ReturnType<typeof createScreenSwap>;
+	let selected = 0;
+	let widgetInstalled = false;
+	let widgetRepaint: (() => void) | undefined;
+	let clock: ReturnType<typeof setInterval> | undefined;
+	let attachRepaint: (() => void) | undefined;
+	/** Bumped on every state change so cached renders know they are stale. */
+	let version = 0;
+	let spin = 0;
+	let spinner: ReturnType<typeof setInterval> | undefined;
+	let lastHint = "";
+
+	const repaint = () => {
+		version++;
+		widgetRepaint?.();
+		attachRepaint?.();
+		if (activeTaskId && lastContext) {
+			const task = registry?.get(activeTaskId);
+			if (task) {
+				const hint = childHint(lastContext, task);
+				const key = hint.join("\n");
+				if (key !== lastHint) {
+					lastHint = key;
+					lastContext.ui.setWidget("subagents-view", hint, { placement: "aboveEditor" });
+				}
+			}
+		}
+	};
+
+	/** Spin only while something runs, so an idle Pi is not redrawn 8 times a second. */
+	const setAnimation = (active: boolean) => {
+		const frames = config.animation.frames;
+		if (active && frames.length > 1 && !spinner) {
+			spinner = setInterval(() => {
+				spin += 1;
+				version += 1;
+				widgetRepaint?.();
+				attachRepaint?.();
+			}, config.animation.intervalMs);
+		} else if (!active && spinner) {
+			clearInterval(spinner);
+			spinner = undefined;
+		}
+	};
+
+	const snippet = (text: string, width: number) => truncateToWidth(text, Math.max(1, width));
+	const dim = (theme: unknown, text: string) => (theme as ThemeLike).fg("dim" as never, text);
+
+	/** Short label for an agent's model: the configured role when there is one. */
+	const modelLabel = (name: string): string | undefined => {
+		const agent = discoverAgents().find((entry) => entry.name.toLowerCase() === name.toLowerCase());
+		const mapped = config.agentModels[agent?.name ?? name] ?? config.agentModels["*"];
+		return mapped ?? agent?.model;
+	};
+
+	/** Validate a resolved model against what this Pi can actually run. */
+	const isKnownModel = (ctx: ExtensionContext, id: string): boolean => {
+		try {
+			const models = ctx.modelRegistry?.getAvailable?.() ?? [];
+			if (models.length === 0) return true;
+			return models.some((model) => `${model.provider}/${model.id}` === id || model.id === id);
+		} catch {
+			return true;
+		}
+	};
+
+	const resolveAgent = (name: string) => {
+		const wanted = name.toLowerCase();
+		return (
+			discoverAgents().find((agent) => agent.name.toLowerCase() === wanted) ??
+			BUILTIN_AGENTS.find((agent) => agent.name.toLowerCase() === wanted)
+		);
+	};
+
+	// --------------------------------------------------------------- delivery
+
+	const deliver = (delivery: Delivery) => {
+		pi.sendMessage(
+			{
+				customType: RESULT_MESSAGE,
+				content: delivery.content,
+				display: true,
+				details: {
+					handle: delivery.taskId,
+					agent: delivery.agent,
+					name: delivery.name,
+					title: delivery.title,
+					state: delivery.state,
+					usage: delivery.usage,
+					elapsedMs: delivery.elapsedMs,
+				},
+			},
+			{ deliverAs: "followUp", triggerTurn: true },
+		);
+	};
+
+	/** Terminal Tasks are recorded so a resumed Parent can show them again. */
+	const persist = (task: Readonly<Task>) => {
+		pi.appendEntry(TASK_ENTRY, {
+			id: task.id,
+			agent: task.agent,
+			title: task.title,
+			prompt: task.prompt,
+			state: task.state,
+			createdAt: task.createdAt,
+			startedAt: task.startedAt,
+			endedAt: task.endedAt,
+			answer: task.answer,
+			error: task.error,
+			partial: task.partial,
+			sessionFile: task.sessionFile,
+			usage: task.usage,
+		});
+	};
+
+	// ---------------------------------------------------------------- dialogs
+
+	let dialogQueue: Promise<unknown> = Promise.resolve();
+
+	const forwardDialog = (request: DialogRequest, agentName: string): Promise<DialogResponse> => {
+		const ctx = lastContext;
+		if (!ctx) return Promise.resolve({ cancelled: true });
+
+		const title = `Subagent ${agentName}: ${request.title ?? request.method}`;
+		const run = async (): Promise<DialogResponse> => {
+			switch (request.method) {
+				case "select": {
+					const value = await ctx.ui.select(title, request.options ?? []);
+					return value === undefined ? { cancelled: true } : { value };
+				}
+				case "confirm":
+					return { confirmed: await ctx.ui.confirm(title, request.message ?? "") };
+				case "input": {
+					const value = await ctx.ui.input(title, request.placeholder);
+					return value === undefined ? { cancelled: true } : { value };
+				}
+				case "editor": {
+					const value = await ctx.ui.editor(title, request.prefill);
+					return value === undefined ? { cancelled: true } : { value };
+				}
+			}
+		};
+
+		// One dialog at a time, or two children asking at once would interleave.
+		const next = dialogQueue.then(run, run);
+		dialogQueue = next.catch(() => undefined);
+		return next;
+	};
+
+	// --------------------------------------------------------------- registry
+
+	const ensureRegistry = (ctx: ExtensionContext): TaskRegistry => {
+		lastContext = ctx;
+		if (registry) return registry;
+
+		registry = new TaskRegistry({
+			concurrency: config.concurrency,
+			messageMode: config.messageMode,
+			maxTokensPerTask: config.maxTokensPerTask,
+			resolveModel: (agent, requested) => resolveModel(agent.name, agent.model, config, requested).model,
+			resolveAgent,
+			sessionDir: path.join(ctx.sessionManager.getSessionDir(), "subagents"),
+			cwd: ctx.cwd,
+			launcher: createRpcLauncher({
+				parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				onDialog: forwardDialog,
+			}),
+			onUpdate: () => {
+				selected = clampSelection();
+				repaint();
+				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
+			},
+			onDelivery: deliver,
+			onTerminal: persist,
+			newId: () => `sa-${randomSuffix()}`,
+		});
+		return registry;
+	};
+
+	const taskRows = () => (registry?.rows() ?? []).filter((row) => row.kind === "task");
+
+	const clampSelection = (): number => Math.min(Math.max(0, selected), registry?.active().length ?? 0);
+
+	const selectedTask = (): Task | undefined => {
+		const rows = taskRows();
+		const row = rows[clampSelection() - 1];
+		return row && row.kind === "task" ? row.task : undefined;
+	};
+
+	// ------------------------------------------------------------------ view
+
+	const syncWidget = (ctx: ExtensionContext) => {
+		lastContext = ctx;
+		const hasTasks = (registry?.active().length ?? 0) > 0;
+		// The widget stays mounted even with no rows: it owns the TUI handle the
+		// transcript swap needs, and /agents can attach with nothing running.
+		if (!hasTasks) ctx.ui.setStatus("subagents", undefined);
+		setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
+		if (hasTasks && !clock) clock = setInterval(() => { if (registry?.active().length) repaint(); }, 1000);
+		if (!hasTasks && clock) { clearInterval(clock); clock = undefined; }
+
+		if (!widgetInstalled) {
+			ctx.ui.setWidget(
+				WIDGET_KEY,
+				(tui, theme) => {
+					const toolDefinitions: Record<string, ReturnType<typeof createBashToolDefinition> | ReturnType<typeof createReadToolDefinition> | ReturnType<typeof createEditToolDefinition> | ReturnType<typeof createWriteToolDefinition> | ReturnType<typeof createFindToolDefinition> | ReturnType<typeof createGrepToolDefinition> | ReturnType<typeof createLsToolDefinition>> = {
+						bash: createBashToolDefinition(ctx.cwd), read: createReadToolDefinition(ctx.cwd), edit: createEditToolDefinition(ctx.cwd), write: createWriteToolDefinition(ctx.cwd), find: createFindToolDefinition(ctx.cwd), grep: createGrepToolDefinition(ctx.cwd), ls: createLsToolDefinition(ctx.cwd),
+					};
+					let cachedWidth = -1;
+					let cachedVersion = -1;
+					let cachedSelection = -1;
+					let cachedFocused = false;
+					let cachedHover: string | null = null;
+					let cachedLines: readonly string[] = [];
+					let hoverRow: string | null = null;
+					let hitMap: Array<string | null> = [];
+					widgetRepaint = () => tui.requestRender();
+
+					const selector: Component = {
+						render(width: number): readonly string[] {
+							if (!screenSwap) {
+								let built: Container | undefined;
+								let builtVersion = -1;
+								let builtExpanded: boolean | undefined;
+
+								const line = (text: string): Component => ({
+									render: (w: number) => [truncateToWidth(text, w)],
+									invalidate() {},
+								});
+
+								const buildTranscript = (task: Task): Container => {
+									const env = renderEnv(theme);
+									const container = new Container();
+									const header = attachedLines(task, {
+										width: 200,
+										env,
+										spin,
+										glyphs: config.glyphs,
+										frames: config.animation.frames,
+									})[0];
+									if (header) container.addChild(line(header));
+									container.addChild({
+										render: (w: number) => [theme.fg("borderMuted", "─".repeat(Math.max(0, w)))],
+										invalidate() {},
+									});
+
+									for (const item of task.transcript) {
+										if (item.kind === "prompt" || item.kind === "steering") {
+											container.addChild(line(theme.fg("dim", item.kind === "prompt" ? "From main" : "From you")));
+											// Pi's own component, so the block matches the Parent exactly.
+											container.addChild(new UserMessageComponent(item.text, getMarkdownTheme(), outputPad()));
+											continue;
+										}
+										if (item.kind === "assistant") {
+											container.addChild(new Markdown(item.text, outputPad(), 0, getMarkdownTheme()));
+											container.addChild(new Spacer(1));
+											continue;
+										}
+										if (item.kind === "tool" && item.toolName) {
+											const tool = new ToolExecutionComponent(
+												item.toolName,
+												item.toolCallId ?? "",
+												item.toolArgs ?? {},
+												{ outputPad: outputPad() },
+												toolDefinitions[item.toolName],
+												tui,
+												ctx.cwd,
+											);
+											tool.markExecutionStarted();
+											tool.setArgsComplete();
+											if (item.toolResult) tool.updateResult(item.toolResult, item.toolPartial);
+											tool.setExpanded(ctx.ui.getToolsExpanded());
+											container.addChild(tool);
+											continue;
+										}
+										container.addChild(line(theme.fg("warning", item.text)));
+									}
+
+									if (task.state === "failed" && task.error) {
+										container.addChild(line(theme.fg("error", `Error: ${task.error}`)));
+									}
+									const usage = usageLine(task.usage);
+									if (usage && task.state !== "running") {
+										container.addChild(new Spacer(1));
+										container.addChild(line(theme.fg("dim", usage)));
+									}
+									if (task.state === "running") {
+										container.addChild(new Spacer(1));
+										container.addChild(
+											line(
+												`${theme.fg("accent", stateGlyph("running", { spin, glyphs: config.glyphs, frames: config.animation.frames }))} ${theme.fg("dim", task.activity ?? "working")}`,
+											),
+										);
+									}
+									return container;
+								};
+
+								const transcript: Component = {
+									render: (w: number) => {
+										const task = activeTaskId ? registry?.get(activeTaskId) : undefined;
+										if (!task) return [];
+										const expanded = ctx.ui.getToolsExpanded();
+										if (!built || builtVersion !== version || builtExpanded !== expanded) {
+											built = buildTranscript(task);
+											builtVersion = version;
+											builtExpanded = expanded;
+										}
+										return built.render(w);
+									},
+									invalidate() {
+										builtVersion = -1;
+									},
+								};
+								screenSwap = createScreenSwap(tui, selector, transcript);
+							}
+							const focused = navMode;
+							if (
+								width === cachedWidth &&
+								version === cachedVersion &&
+								selected === cachedSelection &&
+								focused === cachedFocused &&
+								hoverRow === cachedHover
+							) {
+								return cachedLines;
+							}
+							cachedWidth = width;
+							cachedVersion = version;
+							cachedSelection = selected;
+							cachedFocused = focused;
+							cachedHover = hoverRow;
+
+							const current = clampSelection();
+							const baseRows = registry?.rows() ?? [];
+							const viewed = activeTaskId ? registry?.get(activeTaskId) : undefined;
+							const visibleRows = viewed && !baseRows.some((row) => row.kind === "task" && row.task.id === viewed.id)
+								? [...baseRows, { kind: "task" as const, task: viewed }]
+								: baseRows;
+							const rows = visibleRows.map((row, index) =>
+								row.kind === "main"
+									? { kind: "main" as const, selected: focused && current === 0, active: !activeTaskId, hovered: hoverRow === "main" }
+									: {
+											kind: "task" as const,
+											task: row.task,
+											selected: focused && current === index,
+											active: activeTaskId === row.task.id,
+											hovered: hoverRow === row.task.id,
+										},
+							);
+							const layout = agentListLayout(rows, {
+								width,
+								now: Date.now(),
+								maxRows: config.maxRows,
+								env: renderEnv(theme),
+								spin,
+								glyphs: config.glyphs,
+								frames: config.animation.frames,
+							});
+							const lines = [...layout.lines];
+							hitMap = [...layout.hit];
+							if (lines.length > 0) {
+								const active = (registry?.all() ?? []).filter((task) => task.state === "running" || task.state === "queued").length;
+								const hint = focused
+									? "↑↓ move · enter view · x stop · esc back"
+									: active > 0
+										? `${active} running · ↓ to manage`
+										: undefined;
+								if (hint) {
+									lines.push(snippet(dim(theme, `  ${hint}`), width));
+									hitMap.push(null);
+								}
+							}
+							cachedLines = lines;
+							return lines;
+						},
+						invalidate() {
+							cachedWidth = -1;
+						},
+						handleMouse(event: { type: string; y: number; wheelDelta?: number }) {
+							const rowId = hitMap[event.y] ?? null;
+
+							if (event.type === "move") {
+								if (rowId !== hoverRow) {
+									hoverRow = rowId;
+									repaint();
+								}
+								return { handled: true };
+							}
+
+							if (event.type === "click") {
+								const ctx = lastContext;
+								if (!ctx) return { handled: true };
+								if (rowId === "main") returnToMain(ctx);
+								else if (rowId) {
+									const task = registry?.get(rowId);
+									if (task) void attach(ctx, task);
+								}
+								return { handled: true };
+							}
+
+							if (event.type === "wheel") {
+								const direction = (event.wheelDelta ?? 0) < 0 ? -1 : 1;
+								selected = Math.min(Math.max(0, clampSelection() + direction), registry?.active().length ?? 0);
+								navMode = true;
+								repaint();
+								return { handled: true };
+							}
+
+							return undefined;
+						},
+					};
+					return selector;
+				},
+				{ placement: "belowEditor" },
+			);
+			widgetInstalled = true;
+		}
+		repaint();
+	};
+
+	const focusList = (ctx: ExtensionContext) => {
+		lastContext = ctx;
+		if (!registry || registry.active().length === 0) {
+			ctx.ui.notify("No subagents running. Use /agents to open a finished one.", "info");
+			return;
+		}
+		navMode = true;
+		selected = clampSelection() || 1;
+		repaint();
+	};
+
+	/** Pi's footer reports the Parent's model and context, so it is hidden while a child is shown. */
+	const tintEditor = (ctx: ExtensionContext) => {
+		if (restoreEditor) return;
+		const previous = ctx.ui.getEditorComponent();
+		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+			const editor = previous?.(tui, theme, keybindings) ?? new CustomEditor(tui, theme, keybindings);
+			(editor as unknown as { borderColor: (text: string) => string }).borderColor = (text) => theme.fg("borderAccent", text);
+			return editor;
+		});
+		restoreEditor = () => {
+			ctx.ui.setEditorComponent(previous);
+			restoreEditor = undefined;
+		};
+	};
+
+	const childHint = (ctx: ExtensionContext, task: Task): string[] => {
+		const running = task.state === "running" || task.state === "queued";
+		const label = running ? `@${agentLabel(task.agent)}` : `${agentLabel(task.agent)} finished`;
+		const suffix = running ? "↓ manage · esc main" : "↓ manage · esc main";
+		return [ctx.ui.theme.fg("dim", `${label} · ${suffix}`)];
+	};
+
+	const attach = (ctx: ExtensionContext, task: Task) => {
+		if (task.transcriptMissing) { ctx.ui.notify("The transcript file is missing.", "warning"); return; }
+		if (!screenSwap?.activate()) { ctx.ui.notify("Subagent view unavailable: unsupported Pi TUI layout.", "warning"); return; }
+		if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
+		else parentDraft = ctx.ui.getEditorText();
+		activeTaskId = task.id;
+		ctx.ui.setEditorText(childDrafts.get(task.id) ?? "");
+		navMode = false;
+		ctx.ui.setWidget("subagents-view", childHint(ctx, task), { placement: "aboveEditor" });
+		tintEditor(ctx);
+		repaint();
+	};
+
+	const returnToMain = (ctx: ExtensionContext) => {
+		if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
+		screenSwap?.restore();
+		activeTaskId = undefined;
+		ctx.ui.setEditorText(parentDraft);
+		parentDraft = "";
+		ctx.ui.setWidget("subagents-view", undefined);
+		restoreEditor?.();
+		navMode = false;
+		repaint();
+	};
+	// ------------------------------------------------------------------ /agents
+
+	const recentTasks = (): Task[] =>
+		(registry?.all() ?? [])
+			.filter((task) => task.state !== "running" && task.state !== "queued")
+			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
+
+	pi.registerCommand("agents", {
+		description: "Open a finished or running Subagent",
+		handler: async (_args, ctx) => {
+			lastContext = ctx;
+			if (!registry) {
+				ctx.ui.notify("No subagents yet. The agent delegates work with the task tool.", "info");
+				return;
+			}
+			const live = registry.active();
+			const tasks = [...live, ...recentTasks()];
+			if (tasks.length === 0) {
+				ctx.ui.notify("No subagents yet. The agent delegates work with the task tool.", "info");
+				return;
+			}
+			const labels = tasks.map((task) => pickerLine(task, Date.now()));
+			const choice = await ctx.ui.select("Subagents", labels);
+			if (!choice) return;
+			const task = tasks[labels.indexOf(choice)];
+			if (task) attach(ctx, task);
+		},
+	});
+
+	// -------------------------------------------------------------- shortcuts
+
+	pi.registerShortcut(config.key as KeyId, {
+		description: "Focus the subagent list",
+		handler: async (ctx) => focusList(ctx),
+	});
+
+	// ------------------------------------------------------------------- tool
+
+	pi.registerTool({
+		name: "task",
+		label: "Task",
+		renderShell: "self",
+		description: [
+			"Delegate one task to a background Subagent with its own context. Returns a handle immediately; the result arrives later as a follow-up message. Issue several calls for independent work in parallel.",
+			"",
+			"Available agents:",
+			formatRoster(discoverAgents(), (name) => modelLabel(name)),
+		].join("\n"),
+		promptSnippet: "Delegate a task to a background subagent and receive a handle",
+		promptGuidelines: [
+			"Use task to delegate a self-contained piece of work; it returns immediately and the result arrives later as a follow-up message.",
+			"Do not poll or re-delegate a task that is still running: wait for its follow-up message.",
+			"Issue several task calls when the work is independent; they run concurrently.",
+			"Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as \"Inspect ADR files\"; it labels the Task in the interface.",
+			"task's optional model argument takes a declared role such as \"fast\" or \"deep\"; omit it unless the Task genuinely needs a different model from the agent's configured one.",
+		],
+		parameters: Type.Object({
+			agent: Type.String({ description: "Name of the agent definition to run" }),
+			name: Type.Optional(Type.String({ description: "Short Title Case name for this Task, e.g. \"Inspect ADR files\"" })),
+			model: Type.Optional(
+				Type.String({ description: "Declared model role to run this Task on, e.g. \"fast\". Omit to use the agent's configured model." }),
+			),
+			prompt: Type.String({ description: "Complete, self-contained instructions for the subagent" }),
+		}),
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const current = ensureRegistry(ctx);
+			const agent = resolveAgent(params.agent);
+			const resolution = agent ? resolveModel(agent.name, agent.model, config, params.model) : { source: "inherit" as const };
+			if (resolution.warning) ctx.ui.notify(resolution.warning, "warning");
+			if (resolution.model && !isKnownModel(ctx, resolution.model)) {
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `Unknown model "${resolution.model}" from the ${resolution.source} layer. Fix config.json or the agent file, or omit the model.`,
+						},
+					],
+					details: { handle: "", agent: params.agent, title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
+					isError: true,
+				};
+			}
+			const result = current.start(params.agent, params.prompt, params.name, params.model);
+			if (!result.ok || !result.task) {
+				return {
+					content: [{ type: "text" as const, text: result.error ?? "Could not start the task." }],
+					details: { handle: "", agent: params.agent, title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
+					isError: true,
+				};
+			}
+
+			const task = result.task;
+			syncWidget(ctx);
+			const stateLine = task.state === "queued" ? "queued; it starts when a slot frees up" : "running in the background";
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: `Delegated to ${task.agent} (handle ${task.id}). It is ${stateLine}. The result arrives as a follow-up message; do not poll.`,
+					},
+				],
+				details: {
+					handle: task.id,
+					agent: task.agent,
+					name: task.name,
+					title: task.title,
+					prompt: task.prompt,
+					state: task.state,
+					sessionFile: task.sessionFile,
+				} satisfies TaskDetails,
+			};
+		},
+
+		renderCall() {
+			// The row is drawn once the Task is registered, so it can carry the live
+			// state's background instead of a placeholder that flickers.
+			return EMPTY_COMPONENT;
+		},
+
+		renderResult(result, options, theme) {
+			const details = result.details as TaskDetails | undefined;
+			if (!details?.handle) {
+				const error = result.content.find((item) => item.type === "text");
+				return new Text(theme.fg("error", error?.type === "text" ? error.text : "Unable to start subagent"), 0, 0);
+			}
+
+			const live = registry?.get(details.handle)?.state;
+			const state = (live ?? details.state ?? "running") as TaskState;
+			const background = state === "failed" ? "toolErrorBg" : state === "done" ? "toolSuccessBg" : "toolPendingBg";
+			const box = new Box(1, 1, (text) => theme.bg(background, text));
+			const label = details.name || details.title || taskTitle(details.prompt ?? "");
+			box.addChild(new Text(launchLine(details.agent || "subagent", label, renderEnv(theme)), 0, 0));
+			if (options.expanded) {
+				box.addChild(new Text(theme.fg("dim", `Prompt: ${details.prompt}\nHandle: ${details.handle}`), 0, 0));
+			}
+			return box;
+		},
+	});
+
+	pi.registerMessageRenderer(RESULT_MESSAGE, (message, options, theme) => {
+		const details = message.details as
+			| {
+					state?: "done" | "failed" | "stopped";
+					agent?: string;
+					title?: string;
+					usage?: Parameters<typeof usageLine>[0];
+					elapsedMs?: number;
+			  }
+			| undefined;
+		const headline = deliveryHeadline(details?.state ?? "done", details?.agent ?? "subagent", details?.name ?? details?.title ?? "Subagent", renderEnv(theme), {
+			expanded: options.expanded,
+			usage: details?.usage,
+			elapsedMs: details?.elapsedMs,
+			glyphs: config.glyphs,
+		});
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		box.addChild(new Text(headline, 0, 0));
+		if (!options.expanded) return box;
+		const content =
+			typeof message.content === "string"
+				? message.content
+				: message.content
+						.filter((item) => item.type === "text")
+						.map((item) => item.text ?? "")
+						.join("\n");
+		box.addChild(new Text(`\n${content}`, 0, 0));
+		return box;
+	});
+
+	// ------------------------------------------------------------- lifecycle
+
+	const restore = (ctx: ExtensionContext) => {
+		const current = ensureRegistry(ctx);
+		const tasks = replayTasks({
+			entries: ctx.sessionManager.getBranch(),
+			readTranscriptFile: (file) => {
+				try {
+					return fs.readFileSync(file, "utf-8");
+				} catch {
+					return undefined;
+				}
+			},
+		});
+		if (tasks.length > 0) current.adopt(tasks);
+		syncWidget(ctx);
+	};
+
+	const dispose = () => {
+		if (clock) clearInterval(clock);
+		clock = undefined;
+		if (spinner) clearInterval(spinner);
+		spinner = undefined;
+		spin = 0;
+		lastHint = "";
+		restoreEditor?.();
+		restoreEditor = undefined;
+		screenSwap?.restore();
+		screenSwap = undefined;
+		activeTaskId = undefined;
+		parentDraft = "";
+		childDrafts.clear();
+		unsubscribeInput?.();
+		unsubscribeInput = undefined;
+		registry?.shutdown();
+		registry = undefined;
+		widgetInstalled = false;
+		widgetRepaint = undefined;
+		attachRepaint = undefined;
+		navMode = false;
+		selected = 0;
+		lastContext = undefined;
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		dispose();
+		ensureRegistry(ctx);
+		restore(ctx);
+
+		unsubscribeInput = ctx.ui.onTerminalInput((data) => {
+			// Kitty-protocol terminals deliver a release event for every press
+			// (`\x1b[...:3B`). Acting on it moves the selection twice per key.
+			if (isKeyRelease(data)) return navMode ? { consume: true } : undefined;
+			if (!registry || (registry.active().length === 0 && !activeTaskId)) return undefined;
+			// Never consume keys intended for guardrail dialogs or other focused UI.
+			if (screenSwap && !screenSwap.editorFocused()) return undefined;
+
+			// Esc leaves the Subagent view without touching the running Task.
+			if (!navMode && activeTaskId && matchesKey(data, Key.escape)) {
+				returnToMain(ctx);
+				return { consume: true };
+			}
+
+			if (!navMode) {
+				// Down on an empty editor reaches the list, as in Claude Code.
+				if (matchesKey(data, Key.down) && ctx.ui.getEditorText().trim() === "") {
+					navMode = true;
+					selected = clampSelection() || 1;
+					repaint();
+					return { consume: true };
+				}
+				if (activeTaskId && matchesKey(data, Key.enter)) {
+					const message = ctx.ui.getEditorText();
+					const target = activeTaskId;
+					if (message.trim()) {
+						const current = registry.get(target);
+						if (current && current.state !== "running" && current.state !== "queued") {
+							const resumed = registry.resume(target, message);
+							if (resumed.ok) {
+								ctx.ui.setEditorText("");
+								syncWidget(ctx);
+							} else {
+								ctx.ui.notify(resumed.error ?? "Could not resume that Subagent.", "error");
+							}
+						} else {
+							ctx.ui.setEditorText("");
+							void registry.steer(target, message).catch((error: unknown) => {
+								if (!ctx.ui.getEditorText()) ctx.ui.setEditorText(message);
+								ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+							});
+						}
+					}
+					return { consume: true };
+				}
+				return undefined;
+			}
+
+			if (matchesKey(data, Key.up)) {
+				selected = Math.max(0, clampSelection() - 1);
+				repaint();
+				return { consume: true };
+			}
+			if (matchesKey(data, Key.down)) {
+				selected = Math.min(registry.active().length, clampSelection() + 1);
+				repaint();
+				return { consume: true };
+			}
+			if (matchesKey(data, Key.escape)) {
+				navMode = false;
+				repaint();
+				return { consume: true };
+			}
+			if (matchesKey(data, Key.enter)) {
+				const task = selectedTask();
+				if (task) {
+					void attach(ctx, task);
+					return { consume: true };
+				}
+				returnToMain(ctx);
+				return { consume: true };
+			}
+			if (data === "x") {
+				const task = selectedTask();
+				if (task) {
+					registry.stop(task.id);
+					repaint();
+					return { consume: true };
+				}
+				return undefined;
+			}
+
+			// Anything else returns focus to the editor and is handled normally.
+			navMode = false;
+			repaint();
+			return undefined;
+		});
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		restore(ctx);
+	});
+
+	pi.on("session_shutdown", async () => {
+		dispose();
+	});
+
+	pi.on("input", async (event, ctx) => {
+		if (event.source !== "interactive") return;
+		lastContext = ctx;
+		syncWidget(ctx);
+	});
+}
+
+function randomSuffix(): string {
+	return Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+}
