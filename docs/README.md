@@ -11,7 +11,7 @@ Start with the behaviour, then the decisions behind it.
 |---|---|
 | [agents.md](./agents.md) | Bundled `Explore` and `general-purpose` definitions, frontmatter fields, precedence, model roles and budget |
 | [ui.md](./ui.md) | The UI contract: Agent List, Subagent view, Parent transcript, `/agents`, mouse, keys, and every `config.json` key |
-| [v2.md](./v2.md) | What is deliberately not built yet, and why |
+| [v2.md](./v2.md) | The v2 plan: the environment seam, per-agent limits, worktree isolation, and why nesting stays blocked |
 | [adr/](./adr/) | Decision records |
 | [../GLOSSARY.md](../GLOSSARY.md) | The domain language used across all of the above |
 

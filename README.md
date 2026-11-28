@@ -130,7 +130,7 @@ Optional. pi-attach reads the first of:
 
 - [docs/ui.md](docs/ui.md) — the full UI contract
 - [docs/agents.md](docs/agents.md) — agent definitions, model roles, budget
-- [docs/v2.md](docs/v2.md) — what is deliberately not built yet
+- [docs/v2.md](docs/v2.md) — the v2 plan: worktrees, per-agent limits, nesting
 - [docs/adr/](docs/adr/) — the decisions, including two reversals this work forced
 - [GLOSSARY.md](GLOSSARY.md) — the language used above
 
