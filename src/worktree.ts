@@ -108,7 +108,7 @@ export function createWorktree(options: {
 	const repoCommon = gitCommonDir(options.cwd);
 	if (!repoCommon) throw new Error(`Worktree isolation needs git, and ${options.cwd} is not inside a repository.`);
 	const root = worktreeRoot(options.root);
-	const base = git(options.cwd, ["rev-parse", "HEAD"], false);
+	const base = git(options.cwd, ["rev-parse", "--verify", "HEAD"]);
 	if (!base) throw new Error(`Could not read HEAD in ${options.cwd}. Worktree isolation needs at least one commit.`);
 
 	fs.mkdirSync(root, { recursive: true });

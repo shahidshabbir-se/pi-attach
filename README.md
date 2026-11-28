@@ -56,7 +56,7 @@ Children inherit your installed extensions by default, so guardrail extensions s
 
 ## Worktrees
 
-A Task that writes can run in its own checkout instead of the Parent's directory. `general-purpose` asks for one; `Explore` does not; `isolate: true` overrides either way.
+Tasks run in the Parent's directory by default. Request a separate checkout with `isolate: true`, or set `worktree: true` in an agent definition. Worktree isolation requires a repository with at least one commit.
 
 ```
 Ran in worktree pi-attach/write-hello-b8bxzy (/home/you/.pi/agent/worktrees/sa-b8bxzy).

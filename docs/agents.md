@@ -5,7 +5,7 @@ The extension ships two definitions in `agents/`, so nothing has to be created u
 | Agent | Tools | Use it for |
 |---|---|---|
 | `Explore` | `read`, `grep`, `find`, `ls`, `bash` | Fast, read-only search: where something lives, which files reference a symbol |
-| `general-purpose` | every default tool | Multi-step implementation; runs in its own git worktree |
+| `general-purpose` | every default tool | Multi-step implementation; runs in the parent directory by default |
 
 `agents/explore.md` also spells out its read-only rules in the prompt. The tool list is the honest part of that: `bash` is included for `rg`/`find`, and prompt instructions do not sandbox a shell.
 

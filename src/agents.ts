@@ -79,7 +79,7 @@ export const BUILTIN_AGENTS: AgentDefinition[] = [
 		description: "General-purpose subagent with every default tool.",
 		extensions: "inherit",
 		limits: {},
-		worktree: true,
+		worktree: false,
 		source: "builtin",
 		systemPrompt:
 			"You are a subagent working on a delegated task. Work autonomously, use the tools you have, and finish by reporting what you did and what you found. Do not ask follow-up questions; the caller cannot reply.",

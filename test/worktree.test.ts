@@ -6,6 +6,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createWorktree, isGitRepo, reapWorktrees, releaseWorktree, worktreeBranchName, worktreeRoot } from "../src/worktree.ts";
 
+test("isolation in a repository without commits reports the requirement", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-attach-unborn-"));
+	try {
+		execFileSync("git", ["-C", dir, "init", "-q"]);
+		assert.throws(() => createWorktree({ cwd: dir, taskId: "sa-test", title: "test" }), /needs at least one commit/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 function repository(): string {
 	const dir = mkdtempSync(join(tmpdir(), "pi-attach-worktree-"));
 	execFileSync("git", ["-C", dir, "init", "-q", "-b", "main"]);

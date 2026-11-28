@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.1] - 2026-11-28
+
+- Run bundled agents in the parent directory by default; worktrees are explicitly requested per task or agent.
+- Explain that worktree isolation requires an existing commit when the repository has no HEAD.
+
 ## [0.2.0] - 2026-11-28
 
 - **Worktree isolation.** `worktree: true` in an agent file or `isolate: true` per Task runs that Task in `~/.pi/agent/worktrees/<taskId>` (configurable with `worktree.dir`) on branch `pi-attach/<slug>-<id>`. Checkouts live outside every repository; reaping only touches checkouts whose marker names the same repository. The Delivery reports the branch, diffstat and merge command. `worktree.cleanup` chooses whether the checkout survives; the branch always does. Orphaned worktrees from a killed Parent are reaped at startup, committing their edits first.

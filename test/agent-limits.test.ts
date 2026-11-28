@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { join } from "node:path";
 import { test } from "node:test";
-import { formatRoster, loadAgentsFromDir, readMemory, resolveLimits } from "../src/agents.ts";
+import { BUILTIN_AGENTS, BUNDLED_AGENTS_DIR, formatRoster, loadAgentsFromDir, readMemory, resolveLimits } from "../src/agents.ts";
+
+test("bundled and fallback general-purpose agents do not request isolation", () => {
+	const bundled = loadAgentsFromDir(BUNDLED_AGENTS_DIR, "builtin").find(a => a.name === "general-purpose");
+	assert.ok(bundled);
+	assert.notEqual(bundled.worktree, true);
+	assert.notEqual(BUILTIN_AGENTS.find(a => a.name === "general")?.worktree, true);
+});
 
 function scratch(): string {
 	return mkdtempSync(join(tmpdir(), "pi-attach-limits-"));
