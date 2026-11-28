@@ -1,10 +1,13 @@
 # Changelog
 
+## [0.2.2] - 2026-11-28
+
+- Improve agent navigation with stable selection, contextual hints, and native selected-row highlighting.
+
 ## [0.2.1] - 2026-11-28
 
 - Run bundled agents in the parent directory by default; worktrees are explicitly requested per task or agent.
 - Explain that worktree isolation requires an existing commit when the repository has no HEAD.
-- Improve agent navigation with stable selection, contextual hints, and native selected-row highlighting.
 
 ## [0.2.0] - 2026-11-28
 
