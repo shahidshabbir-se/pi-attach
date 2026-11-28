@@ -29,7 +29,7 @@ Selecting a Task replaces the visible conversation, keeping the editor, both wid
 
 ```
 ◇ Explore · List ADR files in docs                          (Parent transcript)
-✓ Explore · List ADR files in docs — completed · ctrl+o
+✓ Explore · List ADR files in docs — completed · ctrl+o · /agents to view
 ```
 ```
 ● Explore · List ADR files in docs  running · 42s
@@ -54,9 +54,8 @@ $ ls src                      (native tool card, ctrl+o to expand)
 
 ## Parent transcript
 
-- **Launch card** — one line in a padded tool box, agent as the subject: `◇ Explore · List ADR files in docs`. The box background follows the Task: `toolPendingBg` while live, `toolSuccessBg` when done, `toolErrorBg` on failure. No status, no hints: the Agent List already shows `running · 4s` and how to get there. Expanding with `ctrl+o` adds `Prompt:` and `Handle:`.
-- **Delivery** — one padded line: `✓ General · Summarize the docs folder — completed · ctrl+o`. Expanding adds duration, tokens, cost and the answer Markdown. A long report never floods the Parent.
-- Nothing in the Parent transcript repeats the navigation hints; they live in the Agent List and the Subagent view.
+- **Launch card** — one line in a padded tool box, agent as the subject: `◇ Explore · List ADR files in docs · ↓ to manage` while live. The hint disappears when the Task finishes. The box background follows the Task: `toolPendingBg` while live, `toolSuccessBg` when done, `toolErrorBg` on failure. Expanding with `ctrl+o` adds `Prompt:` and `Handle:`.
+- **Delivery** — one padded line: `✓ General · Summarize the docs folder — completed · ctrl+o · /agents to view`. The `/agents` hint remains visible when expanded, alongside duration, tokens, cost and the answer Markdown. A long report never floods the Parent.
 
 ## Running indicator
 

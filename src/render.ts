@@ -249,14 +249,18 @@ export function agentListLayout(
 	const main = rows.find((row) => row.kind === "main");
 	const mainMarker = main?.selected ? env.style.fg("accent", "❯ ") : "  ";
 	const mainLabel = main?.active ? env.style.fg("accent", env.style.bold("main")) : env.style.fg("dim", "main");
-	const lines: string[] = [env.fit(`${mainMarker}${mainLabel}`, width)];
+	const measure = env.measure ?? ((text: string) => text.length);
+	const highlight = (line: string, enabled: boolean): string => {
+		if (!enabled || !env.style.bg) return line;
+		return env.style.bg("selectedBg", line + " ".repeat(Math.max(0, width - measure(line))));
+	};
+	const lines: string[] = [highlight(env.fit(`${mainMarker}${mainLabel}`, width), Boolean(main?.selected || main?.hovered))];
 	const hit: Array<string | null> = ["main"];
 	if (start > 0) {
 		lines.push(env.fit(env.style.fg("dim", `  +${start} more`), width));
 		hit.push(null);
 	}
 
-	const measure = env.measure ?? ((text: string) => text.length);
 	for (const row of visible) {
 		const task = row.task;
 		const depth = row.depth ?? 0;
@@ -273,7 +277,7 @@ export function agentListLayout(
 		const count = row.descendants ? env.style.fg("dim", ` (+${row.descendants})`) : "";
 		const left = env.fit(`${marker}${indent}${glyph} ${agentName}${label}${count}`, Math.max(1, width - suffixWidth - 2));
 		const gap = " ".repeat(Math.max(2, width - measure(left) - suffixWidth));
-		lines.push(env.fit(`${left}${gap}${meta}`, width));
+		lines.push(highlight(env.fit(`${left}${gap}${meta}`, width), depth === 0 && (row.selected || Boolean(row.hovered))));
 		hit.push(depth > 0 ? null : task.id);
 	}
 
@@ -383,12 +387,10 @@ export function agentLabel(name: string): string {
 	return name.length === 0 ? name : `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`;
 }
 
-/**
- * The launch entry in the Parent transcript: who is doing what, in one line.
- * Status, elapsed time and navigation hints live in the Agent List, not here.
- */
-export function launchLine(agent: string, title: string, env: RenderEnv): string {
-	return `${env.style.fg("accent", "◇")} ${env.style.bold(agentLabel(agent))} ${env.style.fg("dim", "·")} ${title}`;
+/** The launch entry offers navigation only while its Task is live. */
+export function launchLine(agent: string, title: string, env: RenderEnv, state?: TaskState): string {
+	const hint = state === "running" || state === "queued" ? env.style.fg("dim", " · ↓ to manage") : "";
+	return `${env.style.fg("accent", "◇")} ${env.style.bold(agentLabel(agent))} ${env.style.fg("dim", "·")} ${title}${hint}`;
 }
 
 /**
@@ -418,6 +420,7 @@ export function deliveryHeadline(
 	} else {
 		parts.push("ctrl+o");
 	}
+	parts.push("/agents to view");
 	const tail = parts.join(" · ");
 	return `${glyph} ${env.style.bold(agentLabel(agent))} ${env.style.fg("dim", "·")} ${title} ${env.style.fg("dim", `— ${tail}`)}`;
 }

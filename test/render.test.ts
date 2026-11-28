@@ -47,6 +47,14 @@ const rows = (tasks: Task[], selected: number): AgentRow[] => [
 	...tasks.map((entry, index) => ({ kind: "task" as const, task: entry, selected: selected === index + 1 })),
 ];
 
+test("selected and hovered rows use the native selection background", () => {
+	const themed: RenderEnv = { ...env, style: { ...env.style, bg: (token, text) => `[${token}]${text}` } };
+	const list: AgentRow[] = [{ kind: "main", selected: true }, { kind: "task", task: task(), selected: false, hovered: true }];
+	const lines = agentListLines(list, { width: 120, now: 2000, maxRows: 8, env: themed });
+	assert.match(lines[0]!, /^\[selectedBg\]/);
+	assert.match(lines[1]!, /^\[selectedBg\]/);
+});
+
 test("elapsed times read naturally", () => {
 	assert.equal(formatElapsed(0), "0s");
 	assert.equal(formatElapsed(45_000), "45s");
@@ -147,10 +155,16 @@ test("usage is summarised for the interface", () => {
 	);
 });
 
-test("the launch entry names the agent as the subject, with no status chrome", () => {
+test("the launch entry offers management only for live tasks", () => {
 	const line = launchLine("explore", "Map the repository", env);
 	assert.equal(line, "{accent:◇} *Explore* {dim:·} Map the repository");
 	assert.doesNotMatch(line, /background|ctrl\+o|↓/);
+	for (const state of ["running", "queued"] as const) {
+		assert.match(launchLine("explore", "Task", env, state), /↓ to manage/);
+	}
+	for (const state of ["done", "failed", "stopped"] as const) {
+		assert.doesNotMatch(launchLine("explore", "Task", env, state), /↓ to manage/);
+	}
 	assert.equal(agentLabel("general"), "General");
 	assert.equal(agentLabel("code-reviewer"), "Code-reviewer");
 });
@@ -212,7 +226,7 @@ test("a delivery is one line that carries the outcome, duration and usage", () =
 	const line = deliveryHeadline("done", "general", "Inspect the project", env, { expanded: false, usage, elapsedMs: 34_000 });
 	assert.match(line, /Explore|General/);
 	assert.match(line, /Inspect the project/);
-	assert.match(line, /completed · ctrl\+o\}$/);
+	assert.match(line, /completed · ctrl\+o · \/agents to view\}$/);
 	assert.doesNotMatch(line, /34s|4t|9\.0k/);
 	assert.equal(line.split("\n").length, 1);
 });
@@ -221,6 +235,10 @@ test("the expanded delivery drops the hint, and failures say failed", () => {
 	const expanded = deliveryHeadline("done", "general", "t", env, { expanded: true, elapsedMs: 2_000, usage: { turns: 4, inputTokens: 9_000, outputTokens: 700 } });
 	assert.match(expanded, /completed · 2s · 4t · 9\.0k in · 700 out/);
 	assert.doesNotMatch(expanded, /ctrl\+o/);
+	assert.match(expanded, /\/agents to view/);
+	for (const state of ["done", "failed", "stopped"] as const) {
+		assert.match(deliveryHeadline(state, "explore", "t", env, { expanded: false }), /\/agents to view/);
+	}
 	assert.match(deliveryHeadline("failed", "explore", "t", env, { expanded: false }), /✗.*failed/);
 	assert.match(deliveryHeadline("stopped", "explore", "t", env, { expanded: false }), /■.*stopped/);
 });

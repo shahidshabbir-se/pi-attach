@@ -9,7 +9,7 @@ import { loadConfig, resolveModel } from "./src/config.ts";
 import { inheritEnvironment, type TaskEnvironment } from "./src/environment.ts";
 import { isGitRepo, reapWorktrees, worktreeEnvironment } from "./src/worktree.ts";
 import { LedgerCache, ledgerPath, writeLedger, type LedgerTask } from "./src/ledger.ts";
-import { isKeyRelease } from "./src/keys.ts";
+import { isKeyRelease, ListSelection } from "./src/keys.ts";
 import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
 import { replayTasks } from "./src/replay.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
@@ -84,7 +84,7 @@ export default function (pi: ExtensionAPI) {
 	let restoreEditor: (() => void) | undefined;
 	const childDrafts = new Map<string, string>();
 	let screenSwap: ReturnType<typeof createScreenSwap>;
-	let selected = 0;
+	const selection = new ListSelection();
 	let widgetInstalled = false;
 	let widgetRepaint: (() => void) | undefined;
 	let clock: ReturnType<typeof setInterval> | undefined;
@@ -296,7 +296,7 @@ export default function (pi: ExtensionAPI) {
 				onDialog: forwardDialog,
 			}),
 			onUpdate: () => {
-				selected = clampSelection();
+				selection.index(taskIds());
 				repaint();
 				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
 			},
@@ -326,7 +326,15 @@ export default function (pi: ExtensionAPI) {
 		});
 	};
 
-	const taskRows = () => (registry?.rows() ?? []).filter((row) => row.kind === "task");
+	const visibleRows = () => {
+		const rows = registry?.rows() ?? [];
+		const viewed = activeTaskId ? registry?.get(activeTaskId) : undefined;
+		return viewed && !rows.some((row) => row.kind === "task" && row.task.id === viewed.id)
+			? [...rows, { kind: "task" as const, task: viewed }]
+			: rows;
+	};
+	const taskRows = () => visibleRows().filter((row) => row.kind === "task");
+	const taskIds = () => taskRows().map((row) => row.task.id);
 
 	/** A child's live Tasks, read from the ledger it publishes. */
 	const nestedFor = (task: Task): LedgerTask[] => {
@@ -351,7 +359,12 @@ export default function (pi: ExtensionAPI) {
 		transcript: [],
 	});
 
-	const clampSelection = (): number => Math.min(Math.max(0, selected), registry?.active().length ?? 0);
+	const clampSelection = (): number => selection.index(taskIds());
+	const selectViewed = () => selection.view(activeTaskId, taskIds());
+	const moveSelection = (direction: number) => {
+		const ids = taskIds();
+		selection.select(selection.index(ids) + direction, ids);
+	};
 
 	const selectedTask = (): Task | undefined => {
 		const rows = taskRows();
@@ -489,10 +502,11 @@ export default function (pi: ExtensionAPI) {
 								screenSwap = createScreenSwap(tui, selector, transcript);
 							}
 							const focused = navMode;
+							const current = clampSelection();
 							if (
 								width === cachedWidth &&
 								version === cachedVersion &&
-								selected === cachedSelection &&
+								current === cachedSelection &&
 								focused === cachedFocused &&
 								hoverRow === cachedHover
 							) {
@@ -500,18 +514,12 @@ export default function (pi: ExtensionAPI) {
 							}
 							cachedWidth = width;
 							cachedVersion = version;
-							cachedSelection = selected;
+							cachedSelection = current;
 							cachedFocused = focused;
 							cachedHover = hoverRow;
 
-							const current = clampSelection();
-							const baseRows = registry?.rows() ?? [];
-							const viewed = activeTaskId ? registry?.get(activeTaskId) : undefined;
-							const visibleRows = viewed && !baseRows.some((row) => row.kind === "task" && row.task.id === viewed.id)
-								? [...baseRows, { kind: "task" as const, task: viewed }]
-								: baseRows;
 							const rows: AgentRow[] = [];
-							visibleRows.forEach((row, index) => {
+							visibleRows().forEach((row, index) => {
 								if (row.kind === "main") {
 									rows.push({ kind: "main", selected: focused && current === 0, active: !activeTaskId, hovered: hoverRow === "main" });
 									return;
@@ -543,7 +551,9 @@ export default function (pi: ExtensionAPI) {
 							if (lines.length > 0) {
 								const active = (registry?.all() ?? []).filter((task) => task.state === "running" || task.state === "queued").length;
 								const hint = focused
-									? "↑↓ move · enter view · x stop · esc back"
+									? selectedTask() && ["running", "queued"].includes(selectedTask()!.state)
+										? "↑↓ move · enter view · x stop · esc back"
+										: "↑↓ move · enter view · esc back"
 									: active > 0
 										? `${active} running · ↓ to manage`
 										: undefined;
@@ -582,7 +592,8 @@ export default function (pi: ExtensionAPI) {
 
 							if (event.type === "wheel") {
 								const direction = (event.wheelDelta ?? 0) < 0 ? -1 : 1;
-								selected = Math.min(Math.max(0, clampSelection() + direction), registry?.active().length ?? 0);
+								if (!navMode) selectViewed();
+								moveSelection(direction);
 								navMode = true;
 								repaint();
 								return { handled: true };
@@ -602,12 +613,12 @@ export default function (pi: ExtensionAPI) {
 
 	const focusList = (ctx: ExtensionContext) => {
 		lastContext = ctx;
-		if (!registry || registry.active().length === 0) {
+		if (!registry || (registry.active().length === 0 && !activeTaskId)) {
 			ctx.ui.notify("No subagents running. Use /agents to open a finished one.", "info");
 			return;
 		}
 		navMode = true;
-		selected = clampSelection() || 1;
+		selectViewed();
 		repaint();
 	};
 
@@ -793,7 +804,7 @@ export default function (pi: ExtensionAPI) {
 			const background = state === "failed" ? "toolErrorBg" : state === "done" ? "toolSuccessBg" : "toolPendingBg";
 			const box = new Box(1, 1, (text) => theme.bg(background, text));
 			const label = details.name || details.title || taskTitle(details.prompt ?? "");
-			box.addChild(new Text(launchLine(details.agent || "subagent", label, renderEnv(theme)), 0, 0));
+			box.addChild(new Text(launchLine(details.agent || "subagent", label, renderEnv(theme), live), 0, 0));
 			if (options.expanded) {
 				box.addChild(new Text(theme.fg("dim", `Prompt: ${details.prompt}\nHandle: ${details.handle}`), 0, 0));
 			}
@@ -872,7 +883,7 @@ export default function (pi: ExtensionAPI) {
 		widgetRepaint = undefined;
 		attachRepaint = undefined;
 		navMode = false;
-		selected = 0;
+		selection.select(0, []);
 		lastContext = undefined;
 	};
 
@@ -903,7 +914,7 @@ export default function (pi: ExtensionAPI) {
 				// Down on an empty editor reaches the list, as in Claude Code.
 				if (matchesKey(data, Key.down) && ctx.ui.getEditorText().trim() === "") {
 					navMode = true;
-					selected = clampSelection() || 1;
+					selectViewed();
 					repaint();
 					return { consume: true };
 				}
@@ -934,12 +945,12 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (matchesKey(data, Key.up)) {
-				selected = Math.max(0, clampSelection() - 1);
+				moveSelection(-1);
 				repaint();
 				return { consume: true };
 			}
 			if (matchesKey(data, Key.down)) {
-				selected = Math.min(registry.active().length, clampSelection() + 1);
+				moveSelection(1);
 				repaint();
 				return { consume: true };
 			}
@@ -959,7 +970,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (data === "x") {
 				const task = selectedTask();
-				if (task) {
+				if (task && (task.state === "running" || task.state === "queued")) {
 					registry.stop(task.id);
 					repaint();
 					return { consume: true };
