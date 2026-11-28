@@ -4,13 +4,16 @@ import { fileURLToPath } from "node:url";
 import { CustomEditor, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Key, Markdown, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { BUILTIN_AGENTS, discoverAgents, formatRoster, type AgentDefinition } from "./src/agents.ts";
+import { BUILTIN_AGENTS, discoverAgents, formatRoster, resolveLimits, type AgentDefinition } from "./src/agents.ts";
 import { loadConfig, resolveModel } from "./src/config.ts";
+import { inheritEnvironment, type TaskEnvironment } from "./src/environment.ts";
+import { isGitRepo, reapWorktrees, worktreeEnvironment } from "./src/worktree.ts";
+import { LedgerCache, ledgerPath, writeLedger, type LedgerTask } from "./src/ledger.ts";
 import { isKeyRelease } from "./src/keys.ts";
 import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
 import { replayTasks } from "./src/replay.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
-import { agentLabel, agentListLayout, agentListLines, pickerLine, attachedLines, deliveryHeadline, launchLine, stateGlyph, usageLine, type RenderEnv } from "./src/render.ts";
+import { agentLabel, agentListLayout, agentListLines, pickerLine, attachedLines, deliveryHeadline, launchLine, stateGlyph, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
 import { TaskRegistry, taskTitle, type Delivery, type Task, type TaskState } from "./src/tasks.ts";
 
 const WIDGET_KEY = "subagents";
@@ -59,9 +62,15 @@ function baseRenderEnv(theme: unknown): RenderEnv {
 }
 
 export default function (pi: ExtensionAPI) {
-	// Guardrails still load in children, but nested Tasks are out of scope for v1.
-	if (process.env.PI_SUBAGENT_CHILD === "1") return;
 	const config = loadConfig(extensionDir);
+	// A child still loads this extension for its guardrails, but grows no Task
+	// list of its own unless nesting is configured below the depth it is at.
+	const depth = (() => {
+		const parsed = Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "", 10);
+		if (Number.isFinite(parsed)) return Math.max(0, parsed);
+		return process.env.PI_SUBAGENT_CHILD === "1" ? 1 : 0;
+	})();
+	if (depth >= config.nesting.maxDepth) return;
 	/** Pi insets transcript content by the outputPad setting; the child view must do the same. */
 	const outputPad = () => (pi.getSettings().outputPad === 0 ? 0 : 1);
 	const renderEnv = (theme: unknown): RenderEnv => baseRenderEnv(theme);
@@ -80,14 +89,57 @@ export default function (pi: ExtensionAPI) {
 	let widgetRepaint: (() => void) | undefined;
 	let clock: ReturnType<typeof setInterval> | undefined;
 	let attachRepaint: (() => void) | undefined;
+	/** Child mode: where this process publishes its own Task list for its Parent. */
+	const childLedgerFile = process.env.PI_ATTACH_LEDGER;
+	const childTaskId = process.env.PI_ATTACH_TASK_ID ?? "";
+	let ledgerWrittenAt = 0;
+	let ledgerTimer: ReturnType<typeof setTimeout> | undefined;
+	let sessionDir = "";
+	/** Parent mode: cached reads of each child's published Task list. */
+	const ledgers = new LedgerCache();
 	/** Bumped on every state change so cached renders know they are stale. */
 	let version = 0;
 	let spin = 0;
 	let spinner: ReturnType<typeof setInterval> | undefined;
 	let lastHint = "";
 
+	/**
+	 * A child republishes its own Task list after every change, so a Parent can
+	 * show nested rows without asking it anything over RPC.
+	 */
+	const publishLedger = (force = false) => {
+		if (!childLedgerFile) return;
+		const now = Date.now();
+		if (!force && now - ledgerWrittenAt < 250) {
+			// A trailing write, or the last state change could be throttled away
+			// and the Parent would wait on a ledger that never says "done".
+			ledgerTimer ??= setTimeout(() => {
+				ledgerTimer = undefined;
+				publishLedger(true);
+			}, 250 - (now - ledgerWrittenAt));
+			return;
+		}
+		ledgerWrittenAt = now;
+		writeLedger(childLedgerFile, {
+			taskId: childTaskId,
+			depth,
+			updatedAt: now,
+			tasks: (registry?.all() ?? []).map((task) => ({
+				id: task.id,
+				agent: task.agent,
+				name: task.name,
+				state: task.state,
+				startedAt: task.startedAt,
+				endedAt: task.endedAt,
+				tokens: (task.usage?.inputTokens ?? 0) + (task.usage?.outputTokens ?? 0),
+				branch: task.worktreeBranch,
+			})),
+		});
+	};
+
 	const repaint = () => {
 		version++;
+		publishLedger();
 		widgetRepaint?.();
 		attachRepaint?.();
 		if (activeTaskId && lastContext) {
@@ -234,8 +286,10 @@ export default function (pi: ExtensionAPI) {
 			messageMode: config.messageMode,
 			maxTokensPerTask: config.maxTokensPerTask,
 			resolveModel: (agent, requested) => resolveModel(agent.name, agent.model, config, requested).model,
+			resolveLimits: (agent) => resolveLimits(agent, config.agentLimits[agent.name] ?? config.agentLimits["*"], ctx.cwd),
+			createEnvironment: (task, agent) => environmentFor(ctx, task, agent),
 			resolveAgent,
-			sessionDir: path.join(ctx.sessionManager.getSessionDir(), "subagents"),
+			sessionDir: (sessionDir = path.join(ctx.sessionManager.getSessionDir(), "subagents")),
 			cwd: ctx.cwd,
 			launcher: createRpcLauncher({
 				parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
@@ -253,7 +307,49 @@ export default function (pi: ExtensionAPI) {
 		return registry;
 	};
 
+	/** Worktrees are opt-in per agent or per Task, and always subject to the kill switch. */
+	const environmentFor = (ctx: ExtensionContext, task: Readonly<Task>, agent: AgentDefinition): TaskEnvironment => {
+		const wanted = task.isolate ?? agent.worktree;
+		if (!wanted || !config.worktree.enabled) return inheritEnvironment(ctx.cwd);
+		if (!isGitRepo(ctx.cwd)) {
+			// An agent's own preference may fall back; an explicit request may not.
+			if (task.isolate === true) throw new Error(`Worktree isolation was requested, but ${ctx.cwd} is not a git repository.`);
+			return inheritEnvironment(ctx.cwd, ["Ran in the parent directory: not a git repository."]);
+		}
+		return worktreeEnvironment({
+			cwd: ctx.cwd,
+			taskId: task.id,
+			title: task.name || task.title,
+			sessionFile: task.sessionFile,
+			cleanup: config.worktree.cleanup,
+			root: config.worktree.dir,
+		});
+	};
+
 	const taskRows = () => (registry?.rows() ?? []).filter((row) => row.kind === "task");
+
+	/** A child's live Tasks, read from the ledger it publishes. */
+	const nestedFor = (task: Task): LedgerTask[] => {
+		if (!sessionDir) return [];
+		const ledger = ledgers.get(ledgerPath(sessionDir, task.id));
+		return (ledger?.tasks ?? []).filter((kid) => kid.state === "running" || kid.state === "queued").slice(0, 4);
+	};
+
+	/** Nested rows are informational: their transcript lives in another process. */
+	const nestedRow = (kid: LedgerTask): Task => ({
+		id: kid.id,
+		agent: kid.agent,
+		name: kid.name,
+		title: kid.name,
+		prompt: "",
+		state: kid.state,
+		createdAt: kid.startedAt ?? Date.now(),
+		startedAt: kid.startedAt,
+		endedAt: kid.endedAt,
+		usage: { inputTokens: kid.tokens ?? 0, outputTokens: 0 },
+		worktreeBranch: kid.branch,
+		transcript: [],
+	});
 
 	const clampSelection = (): number => Math.min(Math.max(0, selected), registry?.active().length ?? 0);
 
@@ -315,6 +411,9 @@ export default function (pi: ExtensionAPI) {
 										frames: config.animation.frames,
 									})[0];
 									if (header) container.addChild(line(header));
+									if (task.environmentKind === "worktree" && task.worktreeBranch) {
+										container.addChild(line(theme.fg("dim", `worktree ${task.worktreeBranch}`)));
+									}
 									container.addChild({
 										render: (w: number) => [theme.fg("borderMuted", "─".repeat(Math.max(0, w)))],
 										invalidate() {},
@@ -411,17 +510,25 @@ export default function (pi: ExtensionAPI) {
 							const visibleRows = viewed && !baseRows.some((row) => row.kind === "task" && row.task.id === viewed.id)
 								? [...baseRows, { kind: "task" as const, task: viewed }]
 								: baseRows;
-							const rows = visibleRows.map((row, index) =>
-								row.kind === "main"
-									? { kind: "main" as const, selected: focused && current === 0, active: !activeTaskId, hovered: hoverRow === "main" }
-									: {
-											kind: "task" as const,
-											task: row.task,
-											selected: focused && current === index,
-											active: activeTaskId === row.task.id,
-											hovered: hoverRow === row.task.id,
-										},
-							);
+							const rows: AgentRow[] = [];
+							visibleRows.forEach((row, index) => {
+								if (row.kind === "main") {
+									rows.push({ kind: "main", selected: focused && current === 0, active: !activeTaskId, hovered: hoverRow === "main" });
+									return;
+								}
+								const kids = nestedFor(row.task);
+								rows.push({
+									kind: "task",
+									task: row.task,
+									selected: focused && current === index,
+									active: activeTaskId === row.task.id,
+									hovered: hoverRow === row.task.id,
+									descendants: kids.length,
+								});
+								for (const kid of kids) {
+									rows.push({ kind: "task", task: nestedRow(kid), selected: false, depth: 1 });
+								}
+							});
 							const layout = agentListLayout(rows, {
 								width,
 								now: Date.now(),
@@ -510,7 +617,8 @@ export default function (pi: ExtensionAPI) {
 		const previous = ctx.ui.getEditorComponent();
 		ctx.ui.setEditorComponent((tui, theme, keybindings) => {
 			const editor = previous?.(tui, theme, keybindings) ?? new CustomEditor(tui, theme, keybindings);
-			(editor as unknown as { borderColor: (text: string) => string }).borderColor = (text) => theme.fg("borderAccent", text);
+			(editor as unknown as { borderColor: (text: string) => string }).borderColor = (text) =>
+				(theme as unknown as ThemeLike).fg("borderAccent" as never, text);
 			return editor;
 		});
 		restoreEditor = () => {
@@ -605,12 +713,16 @@ export default function (pi: ExtensionAPI) {
 			"Issue several task calls when the work is independent; they run concurrently.",
 			"Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as \"Inspect ADR files\"; it labels the Task in the interface.",
 			"task's optional model argument takes a declared role such as \"fast\" or \"deep\"; omit it unless the Task genuinely needs a different model from the agent's configured one.",
+			"Pass isolate: true only when a Task writes files that must not land in the Parent's working tree; the Delivery then names the branch and how to merge it.",
 		],
 		parameters: Type.Object({
 			agent: Type.String({ description: "Name of the agent definition to run" }),
 			name: Type.Optional(Type.String({ description: "Short Title Case name for this Task, e.g. \"Inspect ADR files\"" })),
 			model: Type.Optional(
 				Type.String({ description: "Declared model role to run this Task on, e.g. \"fast\". Omit to use the agent's configured model." }),
+			),
+			isolate: Type.Optional(
+				Type.Boolean({ description: "Run in its own git worktree, so this Task cannot touch the Parent's files. Off unless the agent asks for it." }),
 			),
 			prompt: Type.String({ description: "Complete, self-contained instructions for the subagent" }),
 		}),
@@ -632,7 +744,7 @@ export default function (pi: ExtensionAPI) {
 					isError: true,
 				};
 			}
-			const result = current.start(params.agent, params.prompt, params.name, params.model);
+			const result = current.start(params.agent, params.prompt, params.name, params.model, params.isolate);
 			if (!result.ok || !result.task) {
 				return {
 					content: [{ type: "text" as const, text: result.error ?? "Could not start the task." }],
@@ -694,6 +806,7 @@ export default function (pi: ExtensionAPI) {
 			| {
 					state?: "done" | "failed" | "stopped";
 					agent?: string;
+					name?: string;
 					title?: string;
 					usage?: Parameters<typeof usageLine>[0];
 					elapsedMs?: number;
@@ -767,6 +880,10 @@ export default function (pi: ExtensionAPI) {
 		dispose();
 		ensureRegistry(ctx);
 		restore(ctx);
+
+		// A Parent that was killed cannot clean up after itself.
+		const reaped = reapWorktrees(ctx.cwd, { root: config.worktree.dir });
+		if (reaped.length > 0) ctx.ui.notify(`Reaped ${reaped.length} stale subagent worktree${reaped.length === 1 ? "" : "s"}.`, "info");
 
 		unsubscribeInput = ctx.ui.onTerminalInput((data) => {
 			// Kitty-protocol terminals deliver a release event for every press

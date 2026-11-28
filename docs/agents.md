@@ -5,7 +5,7 @@ The extension ships two definitions in `agents/`, so nothing has to be created u
 | Agent | Tools | Use it for |
 |---|---|---|
 | `Explore` | `read`, `grep`, `find`, `ls`, `bash` | Fast, read-only search: where something lives, which files reference a symbol |
-| `general-purpose` | every default tool | Multi-step research and implementation |
+| `general-purpose` | every default tool | Multi-step implementation; runs in its own git worktree |
 
 `agents/explore.md` also spells out its read-only rules in the prompt. The tool list is the honest part of that: `bash` is included for `rg`/`find`, and prompt instructions do not sandbox a shell.
 
@@ -22,11 +22,19 @@ If the bundled directory is missing or empty, two inline fallbacks (`explore`, `
 
 ```markdown
 ---
-name: Explore
+name: worker
 description: When to use this agent. This text is what the Parent chooses from.
-tools: read, grep, find, ls, bash
+tools: read, grep, edit, write, bash
 model: provider/model-id
 extensions: none
+worktree: true
+maxTurns: 40
+effort: high
+skills: [skills/review]
+mcpServers: [sentry]
+hooks: [hooks/guard.ts]
+memory: [notes/project.md]
+context: none
 ---
 The system prompt.
 ```
@@ -38,6 +46,28 @@ The system prompt.
 | `tools` | Comma-separated list or YAML array; omitted means the child's default selection |
 | `model` | Overrides the Parent's model for this agent |
 | `extensions: none` | Starts the child without discovered extensions, skills, templates or MCP |
+| `worktree: true` | Runs the Task in its own git worktree (see below) |
+| `maxTurns` | Stop after this many assistant turns; the Delivery keeps what it produced |
+| `effort` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` — becomes `--thinking` |
+| `skills` | Paths to preload, or `none` to start without skills |
+| `mcpServers` | Servers this agent may use, or `none`; the others are excluded by tool pattern |
+| `hooks` | Extension files loaded into the child, in order |
+| `memory` | Files appended to the prompt under a `# Memory` heading, capped at 16k characters |
+| `context: none` | Starts the child without `AGENTS.md` / `CLAUDE.md` discovery |
+
+Every limit is checked at launch. A thinking level Pi would reject, a skill directory that does not exist, an unreadable hook or memory file — each fails the Task **before** the child starts, naming the agent and the field. A limit that silently did nothing would be worse than a Task that never ran.
+
+`agentLimits` in config overrides the file, field by field, and `"*"` sets the default for agents without an entry:
+
+```json
+{ "agentLimits": { "Explore": { "maxTurns": 30, "effort": "low" }, "*": { "maxTurns": 80 } } }
+```
+
+## Worktrees
+
+`worktree: true` runs that agent in `~/.pi/agent/worktrees/<taskId>` (or `worktree.dir`), on branch `pi-attach/<slug>-<id>`. Checkouts live outside every repository by default, so a project tree is never touched. The Parent's tree is untouched, and the Delivery names the branch, the diffstat, and the merge command.
+
+A per-Task `isolate: true` overrides the file in either direction. `worktree.enabled: false` in config turns the feature off entirely, whatever the files say. Cleanup follows `worktree.cleanup`: `when-clean` (default) keeps a directory that has changes, `always` commits the leftovers to the branch and reclaims it, `never` keeps everything. Branches are never discarded; only an empty one is deleted. Reaping only touches checkouts whose marker names the same repository, so one shared directory can serve every project. See [ADR 0010](./adr/0010-worktrees-are-opt-in-and-own-their-lifecycle.md).
 
 ## Models
 
@@ -84,6 +114,18 @@ Subagent "Explore" was stopped. Handle: sa-…
 ```
 
 The body is appended to the child's system prompt with `--append-system-prompt`, so Pi's own tool guidance stays intact.
+
+## Nesting
+
+A Subagent runs with `PI_SUBAGENT_DEPTH` set, and `task` is registered only below `nesting.maxDepth` (default `1`). At the limit the tool is **withheld**, as Claude Code does, so the agent does the work itself instead of failing a call.
+
+Raise it to delegate deeper:
+
+```json
+{ "nesting": { "maxDepth": 2 } }
+```
+
+A child that delegates is not finished when its first turn ends: it publishes its own Task list to a ledger, the Parent draws those Tasks as indented rows with a `(+N)` count, and the Parent waits until the child's follow-up turn — the one that carries the nested result — before settling. See [ADR 0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md).
 
 ## How the Parent learns about them
 

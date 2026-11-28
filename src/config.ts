@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AgentLimits } from "./agents.ts";
 
 /** One glyph per settled state. Unicode by default; swap in Nerd Font glyphs here. */
 export interface Glyphs {
@@ -45,6 +46,24 @@ export interface SubagentsConfig {
 	forceModel?: string;
 	/** Stop a Task that spends more than this many tokens, delivering what it produced. */
 	maxTokensPerTask?: number;
+	/** Per-agent limits; beats the agent file. `"*"` is the default for agents without an entry. */
+	agentLimits: Record<string, Partial<AgentLimits>>;
+	/** Worktree isolation for agents that ask for it. */
+	worktree: WorktreeConfig;
+	/** How deep Subagents may delegate. 1 means they cannot. */
+	nesting: { maxDepth: number };
+}
+
+export interface WorktreeConfig {
+	/** Kill switch: false runs every Task in the Parent's directory, whatever the agent asks for. */
+	enabled: boolean;
+	/**
+	 * When the working directory is reclaimed. The branch always survives, so
+	 * `always` discards the checkout, not the work.
+	 */
+	cleanup: "when-clean" | "always" | "never";
+	/** Directory holding the checkouts. Defaults to `<agent dir>/worktrees`. */
+	dir?: string;
 }
 
 export const DEFAULT_CONFIG: SubagentsConfig = {
@@ -56,6 +75,9 @@ export const DEFAULT_CONFIG: SubagentsConfig = {
 	messageMode: "steer",
 	models: {},
 	agentModels: {},
+	agentLimits: {},
+	worktree: { enabled: true, cleanup: "when-clean" },
+	nesting: { maxDepth: 1 },
 };
 
 function readStringMap(value: unknown): Record<string, string> {
@@ -125,6 +147,23 @@ function readAnimation(value: unknown): Animation {
 	return { frames: frames.length > 0 ? frames : DEFAULT_ANIMATION.frames, intervalMs };
 }
 
+function readAgentLimits(value: unknown): Record<string, Partial<AgentLimits>> {
+	if (typeof value !== "object" || value === null) return {};
+	const result: Record<string, Partial<AgentLimits>> = {};
+	for (const [name, entry] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+		result[name] = entry as Partial<AgentLimits>;
+	}
+	return result;
+}
+
+function readWorktree(value: unknown): WorktreeConfig {
+	const raw = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+	const cleanup = raw.cleanup === "always" || raw.cleanup === "never" ? raw.cleanup : "when-clean";
+	const dir = typeof raw.dir === "string" && raw.dir.trim() ? raw.dir.trim() : undefined;
+	return dir ? { enabled: raw.enabled !== false, cleanup, dir } : { enabled: raw.enabled !== false, cleanup };
+}
+
 function positiveInteger(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
@@ -166,6 +205,11 @@ export function loadConfig(extensionDir: string, env: NodeJS.ProcessEnv = proces
 		models: readStringMap(raw.models),
 		agentModels: readStringMap(raw.agentModels),
 		forceModel: typeof raw.forceModel === "string" && raw.forceModel.trim() ? raw.forceModel.trim() : undefined,
+		agentLimits: readAgentLimits(raw.agentLimits),
+		worktree: readWorktree(raw.worktree),
+		nesting: {
+			maxDepth: Math.max(1, positiveInteger((raw.nesting as Record<string, unknown> | undefined)?.maxDepth, DEFAULT_CONFIG.nesting.maxDepth)),
+		},
 		maxTokensPerTask:
 			typeof (raw.budget as Record<string, unknown> | undefined)?.maxTokensPerTask === "number"
 				? Math.max(1_000, Math.floor((raw.budget as Record<string, number>).maxTokensPerTask))

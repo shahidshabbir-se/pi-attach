@@ -23,7 +23,17 @@ export interface RenderEnv {
 
 export type AgentRow =
 	| { kind: "main"; selected: boolean; active?: boolean; hovered?: boolean }
-	| { kind: "task"; task: Task; selected: boolean; active?: boolean; hovered?: boolean };
+	| {
+			kind: "task";
+			task: Task;
+			selected: boolean;
+			active?: boolean;
+			hovered?: boolean;
+			/** 1 for a nested Task, drawn under its Parent's row. */
+			depth?: number;
+			/** How many Tasks this one spawned, shown as `(+N)` on its own row. */
+			descendants?: number;
+	  };
 
 /** Rendered rows plus the row each line belongs to ("main", a Task id, or null). */
 export interface AgentListLayout {
@@ -249,18 +259,22 @@ export function agentListLayout(
 	const measure = env.measure ?? ((text: string) => text.length);
 	for (const row of visible) {
 		const task = row.task;
+		const depth = row.depth ?? 0;
 		const marker = row.selected ? env.style.fg("accent", "❯ ") : "  ";
 		const glyph = env.style.fg(STATE_COLOR[task.state], stateGlyph(task.state, { spin, glyphs, frames }));
 		const color = row.selected || row.active || row.hovered ? "accent" : "text";
-		const agentName = env.style.fg(color, task.agent);
+		const agentName = env.style.fg(depth > 0 ? "dim" : color, task.agent);
 		const rest = rowLabel(task).slice(task.agent.length);
-		const label = env.style.fg(color, rest);
+		const label = env.style.fg(depth > 0 ? "dim" : color, rest);
 		const meta = env.style.fg("dim", rowMeta(task, { now, width, detailed: row.selected || Boolean(row.active) }));
 		const suffixWidth = measure(meta);
-		const left = env.fit(`${marker}${glyph} ${agentName}${label}`, Math.max(1, width - suffixWidth - 2));
+		// Nested rows indent and state their own descendant count, as Claude's panel does.
+		const indent = depth > 0 ? `${"  ".repeat(depth - 1)}└ ` : "";
+		const count = row.descendants ? env.style.fg("dim", ` (+${row.descendants})`) : "";
+		const left = env.fit(`${marker}${indent}${glyph} ${agentName}${label}${count}`, Math.max(1, width - suffixWidth - 2));
 		const gap = " ".repeat(Math.max(2, width - measure(left) - suffixWidth));
 		lines.push(env.fit(`${left}${gap}${meta}`, width));
-		hit.push(task.id);
+		hit.push(depth > 0 ? null : task.id);
 	}
 
 	const hiddenBelow = tasks.length - (start + visible.length);

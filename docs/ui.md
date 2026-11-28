@@ -33,6 +33,7 @@ Selecting a Task replaces the visible conversation, keeping the editor, both wid
 ```
 ```
 ● Explore · List ADR files in docs  running · 42s
+worktree pi-attach/list-adr-files-abc123                     (only for worktree Tasks)
 ──────────────────────────────────────────────────────────
 From main
  Inspect the extension source files.
@@ -47,6 +48,7 @@ $ ls src                      (native tool card, ctrl+o to expand)
 - Tool calls use Pi's own renderers where one exists, so `ctrl+o` expands them exactly as in the Parent.
 - A running Task ends with a live `<glyph> <activity>` line (`● read tasks.ts` by default); queued Tasks say so; a missing transcript is stated instead of showing an empty view.
 - Finished Tasks print their own usage, because the footer belongs to the Parent session.
+- A Worktree Task prints its branch under the header, so the view says which checkout it is.
 - Selecting **main**, or pressing Esc in the view, returns to the Parent without stopping anything. Esc in the Agent List only leaves the list.
 - The hint above the editor is the only navigation chrome in this view.
 
@@ -94,6 +96,31 @@ Hit-testing is unit-tested against the rendered layout. Delivery of mouse events
 | `agentModels` | `{}` | Role or model per agent name; `"*"` is the default |
 | `forceModel` | unset | Role or id forced onto every Subagent, ignoring files and requests |
 | `budget.maxTokensPerTask` | unset | Stop a Task that spends more than this |
+| `agentLimits` | `{}` | Per-agent limits that override the agent file, e.g. `{ "Explore": { "maxTurns": 30 } }`; `"*"` is the default |
+| `worktree.enabled` | `true` | Kill switch for worktree isolation; `false` runs every Task in the Parent's directory |
+| `worktree.cleanup` | `when-clean` | `when-clean` keeps a worktree that has changes, `always` commits leftovers and reclaims it, `never` keeps everything |
+| `worktree.dir` | `~/.pi/agent/worktrees` | Where checkouts are created; `~` is expanded, and any path works |
+| `nesting.maxDepth` | `1` | How deep Subagents may delegate; `1` means they cannot |
+
+## Worktrees, orphans, and what you will see
+
+A Worktree Task runs in `~/.pi/agent/worktrees/<taskId>` (configurable with `worktree.dir`) on branch `pi-attach/<slug>-<id>`, so parallel writers never share a tree and the Parent's checkout stays clean. The working directory is reclaimed according to `worktree.cleanup`; the branch is kept unless the Task changed nothing at all.
+
+A Parent that is killed cannot clean up after itself, so starting Pi in a repository reaps worktrees whose owning process is gone and reports `Reaped 2 stale subagent worktrees.`. Reaping commits uncommitted edits to the branch before removing the checkout, so it is lossless.
+
+The Delivery states the things that are easy to get wrong: a worktree is a working directory, not a sandbox — a Task given an absolute path can still write into the Parent's tree — the worktree branches from `HEAD`, so **uncommitted Parent edits are not in the child's checkout**; and a directory that is not a git repository cannot be isolated — an explicit `isolate: true` fails the Task, while an agent's own `worktree: true` falls back to the Parent's directory and says so.
+
+## Nested rows
+
+With `nesting.maxDepth` above `1`, a child's own Tasks appear under it, indented, while they are live:
+
+```
+main
+❯ general-purpose  Nested check (+1)                        running · 21s · 5.0k tok
+  └ ● Explore  List files                                   running · 15s · 2.1k tok
+```
+
+`(+N)` counts the live descendants a Task has. A nested row is informational: its transcript lives in another process, so it cannot be attached to or stopped from here — select its parent Task instead. A child that delegated is held open until its follow-up turn carries the nested result, which is why the parent row keeps saying `running` after the child's first turn ends.
 
 ## /agents
 

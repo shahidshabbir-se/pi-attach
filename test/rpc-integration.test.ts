@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inheritEnvironment } from '../src/environment.ts';
 import { createRpcLauncher } from "../src/rpc-child.ts";
 import type { ChildEvent, Task } from "../src/tasks.ts";
 
@@ -37,7 +38,7 @@ test("RPC subprocess streams activity, settles and exits", { timeout: 5000 }, as
       let handle: ReturnType<ReturnType<typeof createRpcLauncher>['launch']>;
       handle = createRpcLauncher({invocation:{command:process.execPath,args:[script]}}).launch({
         task, agent:{name:'general',description:'',systemPrompt:'test',extensions:'inherit',source:'builtin'},
-        cwd:dir, sessionDir:join(dir,'sessions'), emit(event) {
+        environment: inheritEnvironment(dir), limits: {}, sessionDir:join(dir,'sessions'), emit(event) {
           events.push(event);
           if(event.kind === 'transcript' && event.item.kind === 'tool') void handle.steer!('Check tests');
           if(event.kind === 'settled' || event.kind === 'failed') resolve(event);
@@ -78,7 +79,7 @@ async function runDialogChild(answer: string, onDialog: (request: any, agent: st
     const timer = setTimeout(() => reject(new Error('dialog timeout')), 4000);
     createRpcLauncher({invocation:{command:process.execPath,args:[script]}, onDialog}).launch({
       task, agent:{name:'general',description:'',systemPrompt:'t',extensions:'inherit',source:'builtin'},
-      cwd:dir, sessionDir:join(dir,'sessions'), emit(event) {
+      environment: inheritEnvironment(dir), limits: {}, sessionDir:join(dir,'sessions'), emit(event) {
         if(event.kind === 'settled' || event.kind === 'failed') { clearTimeout(timer); resolve({ event, dir }); }
       },
     });

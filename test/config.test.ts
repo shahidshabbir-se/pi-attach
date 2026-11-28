@@ -111,3 +111,47 @@ test("a token budget is read from config.json", () => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("worktrees are on by default, with a policy that keeps work", () => {
+	assert.deepEqual(DEFAULT_CONFIG.worktree, { enabled: true, cleanup: "when-clean" });
+	const dir = mkdtempSync(join(tmpdir(), "pi-attach-worktree-config-"));
+	try {
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ worktree: { enabled: false, cleanup: "never" } }));
+		assert.deepEqual(loadConfig(dir, { HOME: dir }).worktree, { enabled: false, cleanup: "never" });
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ worktree: { cleanup: "sometimes" } }));
+		assert.deepEqual(loadConfig(dir, { HOME: dir }).worktree, { enabled: true, cleanup: "when-clean" }, "unknown policies fall back");
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ worktree: { dir: "~/checkouts" } }));
+		assert.equal(loadConfig(dir, { HOME: dir }).worktree.dir, "~/checkouts", "the checkout root can be moved");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("nesting defaults to one level and never goes below it", () => {
+	assert.equal(DEFAULT_CONFIG.nesting.maxDepth, 1);
+	const dir = mkdtempSync(join(tmpdir(), "pi-attach-nesting-config-"));
+	try {
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ nesting: { maxDepth: 3 } }));
+		assert.equal(loadConfig(dir, { HOME: dir }).nesting.maxDepth, 3);
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ nesting: { maxDepth: 0 } }));
+		assert.equal(loadConfig(dir, { HOME: dir }).nesting.maxDepth, 1);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("per-agent limits are read from config and keep their shape", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-attach-agent-limits-"));
+	try {
+		writeFileSync(
+			join(dir, "config.json"),
+			JSON.stringify({ agentLimits: { Explore: { maxTurns: 10 }, "*": { effort: "low" }, broken: "nope" } }),
+		);
+		const config = loadConfig(dir, { HOME: dir });
+		assert.deepEqual(config.agentLimits.Explore, { maxTurns: 10 });
+		assert.deepEqual(config.agentLimits["*"], { effort: "low" });
+		assert.equal(config.agentLimits.broken, undefined, "a non-object entry is ignored");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

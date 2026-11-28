@@ -9,9 +9,11 @@ import {
 	type ChildEvent,
 	type ChildLauncher,
 	type Delivery,
+	type LaunchLimits,
 	type LaunchRequest,
 	type Task,
 } from "../src/tasks.ts";
+import type { TaskEnvironment } from "../src/environment.ts";
 
 const explore: AgentDefinition = {
 	name: "explore",
@@ -28,7 +30,18 @@ interface Launch {
 	emit(event: ChildEvent): void;
 }
 
-function harness(options: { concurrency?: number; agents?: AgentDefinition[]; model?: string; maxTokens?: number } = {}) {
+function harness(
+	options: {
+		concurrency?: number;
+		agents?: AgentDefinition[];
+		model?: string;
+		maxTokens?: number;
+		limits?: LaunchLimits;
+		limitsError?: string;
+		environment?: TaskEnvironment;
+		environmentError?: string;
+	} = {},
+) {
 	const launches: Launch[] = [];
 	const deliveries: Delivery[] = [];
 	const terminal: Task[] = [];
@@ -63,6 +76,20 @@ function harness(options: { concurrency?: number; agents?: AgentDefinition[]; mo
 		onDelivery: (delivery) => deliveries.push(delivery),
 		...(options.model ? { resolveModel: () => options.model } : {}),
 		...(options.maxTokens ? { maxTokensPerTask: options.maxTokens } : {}),
+		...(options.limitsError
+			? { resolveLimits: () => ({ error: options.limitsError! }) }
+			: options.limits
+				? { resolveLimits: () => ({ limits: options.limits! }) }
+				: {}),
+		...(options.environmentError
+			? {
+					createEnvironment: () => {
+						throw new Error(options.environmentError);
+					},
+				}
+			: options.environment
+				? { createEnvironment: () => options.environment! }
+				: {}),
 		onTerminal: (task) => terminal.push(task as Task),
 		newId: () => `sa-${++counter}`,
 	});
@@ -91,7 +118,7 @@ test("starting one Task launches a child and reports a handle", () => {
 	assert.equal(h.launches[0]?.request.agent.name, "explore");
 	assert.equal(h.launches[0]?.request.task.prompt, "Map the repository layout");
 	assert.equal(h.launches[0]?.request.sessionDir, "/tmp/sessions/subagents");
-	assert.equal(h.launches[0]?.request.cwd, "/work");
+	assert.equal(h.launches[0]?.request.environment.cwd, "/work");
 });
 
 test("an unknown agent fails without launching or delivering", () => {
@@ -398,4 +425,67 @@ test("a Task over its token budget is stopped with an explanation", () => {
 	assert.equal(h.launches[0]?.stopped, true);
 	assert.equal(h.registry.get(task.id)?.state, "stopped");
 	assert.match(h.deliveries[0]?.content ?? "", /token budget of 5,000 exceeded \(5,100 spent\)/);
+});
+
+test("a turn cap stops the Task and delivers what it had", () => {
+	const h = harness({ limits: { maxTurns: 2 } });
+	h.registry.start("explore", "Count the files");
+	const launch = h.launches[0]!;
+	launch.emit({ kind: "transcript", item: { kind: "assistant", text: "one", blockId: "1:0" } });
+	launch.emit({ kind: "usage", usage: { turns: 2 } });
+
+	const task = h.registry.get("sa-1")!;
+	assert.equal(task.state, "stopped");
+	assert.equal(launch.stopped, true, "the child is stopped, not left running");
+	assert.match(task.partial ?? "", /turn limit of 2 reached/);
+	assert.equal(h.deliveries.length, 1);
+	assert.match(h.deliveries[0]!.content, /turn limit of 2 reached/);
+	assert.match(h.deliveries[0]!.content, /one/, "partial output survives the cap");
+});
+
+test("the environment's note is part of the delivery, and it is released once", () => {
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		branch: "pi-attach/list-adr-abc123",
+		describe: () => ({ cwd: "/wt/list-adr", branch: "pi-attach/list-adr-abc123" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: ["Ran in worktree pi-attach/list-adr-abc123 (/wt/list-adr).", "Merge with: git merge pi-attach/list-adr-abc123"] };
+		},
+	};
+	const h = harness({ environment });
+	h.registry.start("explore", "Write the docs");
+	assert.equal(h.launches[0]?.request.environment.cwd, "/wt/list-adr", "the child runs in the worktree");
+
+	h.launches[0]!.emit({ kind: "settled", answer: "written" });
+	assert.deepEqual(released, ["done"]);
+	const content = h.deliveries[0]!.content;
+	assert.match(content, /Ran in worktree pi-attach\/list-adr-abc123/);
+	assert.match(content, /Merge with: git merge pi-attach\/list-adr-abc123/);
+	assert.ok(content.indexOf("written") < content.indexOf("Ran in worktree"), "the answer comes before where it ran");
+});
+
+test("an environment that cannot be created fails the Task before any child starts", () => {
+	const h = harness({ environmentError: "Worktree isolation needs git, and /work is not inside a repository." });
+	h.registry.start("explore", "Write the docs");
+	assert.equal(h.launches.length, 0);
+	assert.equal(h.registry.get("sa-1")?.state, "failed");
+	assert.match(h.deliveries[0]!.content, /not inside a repository/);
+});
+
+test("invalid limits fail the Task before any child starts", () => {
+	const h = harness({ limitsError: 'worker: effort "turbo" is not a thinking level.' });
+	h.registry.start("explore", "Do work");
+	assert.equal(h.launches.length, 0);
+	assert.equal(h.registry.get("sa-1")?.state, "failed");
+	assert.match(h.deliveries[0]!.content, /effort "turbo"/);
+});
+
+test("a per-Task isolate request is carried into the launch", () => {
+	const h = harness();
+	h.registry.start("explore", "Write the docs", undefined, undefined, true);
+	assert.equal(h.registry.get("sa-1")?.isolate, true);
+	assert.equal(h.launches[0]?.request.task.isolate, true);
 });

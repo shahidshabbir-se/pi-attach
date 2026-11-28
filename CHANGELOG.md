@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.0] - 2026-11-28
+
+- **Worktree isolation.** `worktree: true` in an agent file or `isolate: true` per Task runs that Task in `~/.pi/agent/worktrees/<taskId>` (configurable with `worktree.dir`) on branch `pi-attach/<slug>-<id>`. Checkouts live outside every repository; reaping only touches checkouts whose marker names the same repository. The Delivery reports the branch, diffstat and merge command. `worktree.cleanup` chooses whether the checkout survives; the branch always does. Orphaned worktrees from a killed Parent are reaped at startup, committing their edits first.
+- **Per-agent limits.** `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory` and `context` in agent frontmatter, overridable with `agentLimits` in config. Every value is validated before the child starts. `mcpServers` filters connections, not tools: the child runs against a mirrored agent directory whose `mcp.json` holds only the servers it named.
+- **Nesting.** Children carry `PI_SUBAGENT_DEPTH`; `task` is withheld at `nesting.maxDepth` (default `1`). Above it, a child publishes its Task list to a ledger, the Parent draws those Tasks as indented rows with `(+N)` counts, and a child that delegated is held open until its follow-up turn carries the nested result.
+- **Environment seam.** `LaunchRequest` now carries `environment` and `limits`; `inheritEnvironment` is the Parent-directory implementation.
+- The Subagent view shows the worktree branch under its header.
+- Delivery changes list untracked files by name, not just a count.
+- `npm run typecheck` (TypeScript) joins the test commands.
+
 ## [0.1.0] - 2026-11-28
 
 First release.

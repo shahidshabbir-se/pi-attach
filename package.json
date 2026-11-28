@@ -1,7 +1,7 @@
 {
   "name": "pi-attach",
-  "version": "0.1.0",
-  "description": "Subagents for Pi you can attach to — live transcripts, steering and resume, drawn by Pi's own TUI.",
+  "version": "0.2.0",
+  "description": "Subagents for Pi you can attach to \u2014 live transcripts, steering and resume, drawn by Pi's own TUI.",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -46,7 +46,8 @@
   "scripts": {
     "test": "node --test 'test/*.test.ts'",
     "test:tui": "python3 test/tui-probe.py",
-    "check": "bun build index.ts --target node --packages external --outfile /tmp/pi-attach-build.js"
+    "check": "bun build index.ts --target node --packages external --outfile /tmp/pi-attach-build.js",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -56,7 +57,8 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.7.0",
     "@earendil-works/pi-tui": "^1.7.0",
-    "typebox": "^1.4.7"
+    "typebox": "^1.4.7",
+    "typescript": "^5.9.3"
   },
   "engines": {
     "node": ">=22"

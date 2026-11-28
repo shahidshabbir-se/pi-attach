@@ -32,7 +32,8 @@ export function createScreenSwap(tui: TUI, selector: Component, transcript: Comp
 	let active = false;
 	return {
 		editorFocused(): boolean {
-			return (editor as Container).children.includes(tui.getFocusedComponent() as Component);
+			const focused = (tui as unknown as { getFocusedComponent(): Component }).getFocusedComponent();
+			return (editor as Container).children.includes(focused);
 		},
 		activate(): boolean {
 			if (active) return doc.children[2] === transcript;

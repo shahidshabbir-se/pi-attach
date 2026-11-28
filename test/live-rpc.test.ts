@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
+import { inheritEnvironment } from "../src/environment.ts";
 import { createRpcLauncher } from "../src/rpc-child.ts";
 import type { ChildEvent, Task } from "../src/tasks.ts";
 
@@ -48,7 +49,8 @@ test("a real child settles with an answer and a nested session file", { skip: !l
 					systemPrompt: "You are a terse test subagent. Answer in one word.",
 				},
 				sessionDir,
-				cwd: process.cwd(),
+				environment: inheritEnvironment(process.cwd()),
+				limits: {},
 				emit(event) {
 					events.push(event);
 					if (event.kind === "settled" || event.kind === "failed") {

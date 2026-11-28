@@ -26,35 +26,28 @@ No tmux. No panes. No overlay. It is drawn by Pi and works in any terminal.
 | Resume | `--session <file>` on the finished child |
 | Sessions | children write to `<parent session>/subagents`, so `/resume` stays clean |
 | Rendering | Pi's `UserMessageComponent`, Markdown, `ToolExecutionComponent` |
+| Writes | opt-in git worktree per Task, on its own branch, with a merge command in the Delivery |
+| Limits | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent |
 
-## The 30-second tour
+## Screens
 
-| Step | What you see |
-|---|---|
-| **Delegate** | `task` returns a handle immediately; the box in the transcript is one line |
-| **Watch** | the Agent List under the editor shows live Tasks, tokens and elapsed time |
-| **Attach** | `↓` then `Enter` — the child's conversation replaces the parent's |
-| **Steer** | type and press Enter; the child picks it up mid-run |
-| **Return** | `Esc` goes back; nothing is stopped |
-| **Reopen** | `/agents` lists live and finished Tasks; finished ones leave the list |
+![Two running tasks with live tokens](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-list.png)
 
-![Two running tasks, live tokens](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-list.png)
+![Attached to a running agent: its own header, its worktree branch, its prompt and tool cards](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-steer.png)
 
-![Attached to a running agent, with the steer message and its native tool cards](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-steer.png)
+![The delivery, naming the branch, the new files and the merge command](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-delivery.png)
 
-![The /agents picker, listing live and finished tasks](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-agents.png)
-
-![A delivery, expanded to its answer](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-delivery.png)
+![The /agents picker, listing live and finished tasks with time and tokens](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-agents.png)
 
 ## Tools
 
 The parent model gets one tool:
 
 ```ts
-task({ agent: "Explore", name?: "List ADR files", prompt: "…", model?: "fast" })
+task({ agent: "Explore", name?: "List ADR files", prompt: "…", model?: "fast", isolate?: true })
 ```
 
-`name` labels the Task in the Agent List and its delivery. `model` asks for a declared role such as `fast`; leave it out unless the Task needs something different.
+`name` labels the Task in the Agent List and its delivery. `model` asks for a declared role such as `fast`; leave it out unless the Task needs something different. `isolate: true` runs the Task in its own git worktree.
 
 Concurrency is capped (default 4) and the rest queue. `x` in the Agent List stops a Task. Closing Pi stops its children.
 
@@ -68,6 +61,51 @@ Two definitions ship inside the package:
 Drop `~/.pi/agent/agents/<name>.md` to override one by name, or to add your own. The current roster, with each agent's role and model, is part of the `task` tool description, so the parent knows what it can delegate to.
 
 Children inherit your installed extensions by default, so guardrail extensions still ask you before doing something risky — the dialog names the agent that triggered it. An agent can opt out with `extensions: none`.
+
+## Worktrees
+
+A Task that writes can run in its own checkout instead of the Parent's directory. `general-purpose` asks for one; `Explore` does not; `isolate: true` overrides either way.
+
+```
+Ran in worktree pi-attach/write-hello-b8bxzy (/home/you/.pi/agent/worktrees/sa-b8bxzy).
+Changes: 1 file changed, 1 insertion(+)
+Merge with: git merge pi-attach/write-hello-b8bxzy
+```
+
+The checkout lives under Pi's agent directory (`~/.pi/agent/worktrees/`), so no project tree is ever touched, and `worktree.dir` moves it; the branch is kept, so nothing is lost. It is a working directory, not a sandbox: a Task that is handed an absolute path can still write there. `worktree.cleanup` decides whether a directory survives a Task — `when-clean` keeps one that has changes, `always` commits the leftovers to the branch and reclaims it. A Parent that dies leaves its worktrees behind, so starting Pi in a repository reaps the orphans, committing their edits to the branch first. `worktree.enabled: false` turns the whole feature off.
+
+## Limits
+
+An agent file can bound how a Task runs, and every limit is checked before the child starts:
+
+```markdown
+---
+name: reviewer
+tools: read, grep, bash
+worktree: true
+maxTurns: 30
+effort: high
+skills: [skills/review]
+mcpServers: [sentry]
+memory: [notes/project.md]
+context: none
+---
+```
+
+`agentLimits` in config overrides the file; a bad level or a missing path fails the Task, naming the field, rather than silently doing nothing.
+
+`mcpServers` is connection-level: the child gets a mirrored agent directory whose `mcp.json` holds only the servers the agent named, with auth, settings and extensions symlinked through, so unwanted servers never connect.
+
+## Nesting
+
+`nesting.maxDepth` (default `1`) withholds `task` from a Subagent at the limit, as Claude Code does. Raise it and a child's Tasks appear as nested rows under it:
+
+```
+❯ general-purpose  Nested check (+1)        running · 21s
+  └ ● Explore  List files                   running · 15s
+```
+
+A child that delegated is held open until its follow-up turn carries the nested result, so the answer that comes back is the child's real answer, not its first "delegated" line.
 
 ## Models
 
@@ -112,6 +150,11 @@ Optional. pi-attach reads the first of:
 | `agentModels` | `{}` | Role or model per agent; `"*"` is the default |
 | `forceModel` | unset | Role or id forced onto every Subagent |
 | `budget.maxTokensPerTask` | unset | Stop a Task that spends more than this |
+| `agentLimits` | `{}` | Per-agent limits that beat the agent file; `"*"` is the default |
+| `worktree.enabled` | `true` | Kill switch for worktree isolation |
+| `worktree.cleanup` | `when-clean` | `when-clean`, `always` (commit leftovers, reclaim) or `never` |
+| `worktree.dir` | `~/.pi/agent/worktrees` | Where checkouts are created |
+| `nesting.maxDepth` | `1` | How deep Subagents may delegate; `1` withholds `task` from Subagents |
 
 ## Keys
 
@@ -130,7 +173,6 @@ Optional. pi-attach reads the first of:
 
 - [docs/ui.md](docs/ui.md) — the full UI contract
 - [docs/agents.md](docs/agents.md) — agent definitions, model roles, budget
-- [docs/v2.md](docs/v2.md) — the v2 plan: worktrees, per-agent limits, nesting
 - [docs/adr/](docs/adr/) — the decisions, including two reversals this work forced
 - [GLOSSARY.md](GLOSSARY.md) — the language used above
 
@@ -143,7 +185,7 @@ npm run test:tui                      # drives real Pi in a PTY: /agents, attach
 PI_SUBAGENTS_LIVE=1 node --test test/live-rpc.test.ts   # one real child, costs a model call
 ```
 
-## Limits worth knowing
+## Known limits
 
 - The view swap depends on Pi's internal layout. It validates before touching anything, restores exactly what it replaced, and refuses with a warning otherwise — that code lives in one module and is covered by the real-TUI probe.
 - The footer always describes the parent session; a child's usage is printed inside its own transcript.

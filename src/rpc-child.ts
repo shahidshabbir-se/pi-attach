@@ -1,6 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { readMemory } from "./agents.ts";
+import { ledgerPath, readLedger } from "./ledger.ts";
+import { createFilteredAgentDir } from "./mcp.ts";
 import { formatToolCall } from "./render.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
@@ -27,6 +30,8 @@ export interface RpcLauncherOptions {
 	spawnChild?: typeof spawn;
 	/** Grace period before SIGTERM, then before SIGKILL, in milliseconds. */
 	stopGraceMs?: number;
+	/** Agent directory to mirror for MCP filtering; defaults to Pi's own. */
+	agentDir?: string;
 }
 
 /**
@@ -73,6 +78,19 @@ export function childArgs(request: LaunchRequest, options: { promptFile: string;
 	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
 	if (agent.extensions === "none") args.push("--no-extensions");
 
+	const limits = request.limits;
+	if (limits.effort) args.push("--thinking", limits.effort);
+	if (limits.contextFiles === "none") args.push("--no-context-files");
+
+	if (limits.skills === "none") args.push("--no-skills");
+	else if (Array.isArray(limits.skills)) for (const skill of limits.skills) args.push("--skill", skill);
+
+	// A named list is handled by a filtered --agent-dir, built in launch().
+	if (limits.mcpServers === "none") args.push("--no-mcp");
+
+	// Hooks are extensions, which Pi loads in order.
+	for (const hook of limits.hooks ?? []) args.push("--extension", hook);
+
 	return args;
 }
 
@@ -105,7 +123,10 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			let settled = false;
 			let child: ChildProcess | undefined;
 			let promptFile: string | undefined;
+			let filteredAgentDir: string | undefined;
 			const stopTimers: NodeJS.Timeout[] = [];
+			let holdTimer: NodeJS.Timeout | undefined;
+			let holdSince = 0;
 			let assistantText = "";
 			let assistantError: string | undefined;
 			let messageNumber = 0;
@@ -119,15 +140,31 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				if (settled || stopped) return;
 				settled = true;
 				for (const timer of stopTimers) clearTimeout(timer);
+				if (holdTimer) clearInterval(holdTimer);
 				request.emit(event);
 				child?.stdin?.end();
 				if (promptFile) fs.rmSync(promptFile, { force: true });
+				if (filteredAgentDir) fs.rmSync(filteredAgentDir, { recursive: true, force: true });
 			};
 
 			try {
 				fs.mkdirSync(request.sessionDir, { recursive: true });
 				promptFile = path.join(request.sessionDir, `prompt-${request.task.id}.md`);
-				fs.writeFileSync(promptFile, request.agent.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+				const memory = readMemory(request.limits.memory, request.environment.cwd);
+				if (memory.error) throw new Error(`memory could not be read: ${memory.error}`);
+				const prompt = memory.text ? `${request.agent.systemPrompt}\n\n${memory.text}` : request.agent.systemPrompt;
+				fs.writeFileSync(promptFile, prompt, { encoding: "utf-8", mode: 0o600 });
+
+				// Only the servers this agent named may connect: Pi reads mcp.json
+				// from the agent directory, so give the child a mirrored one.
+				if (Array.isArray(request.limits.mcpServers) && request.limits.mcpServers.length > 0) {
+					filteredAgentDir = createFilteredAgentDir(
+						path.join(request.sessionDir, `mcp-${request.task.id}`),
+						request.limits.mcpServers,
+						request.parentCwd,
+						options.agentDir,
+					);
+				}
 			} catch (error) {
 				finish({ kind: "failed", error: `Could not prepare the subagent: ${describe(error)}` });
 				return { stop() {} };
@@ -137,6 +174,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			const args = [
 				...invocation.args,
 				...childArgs(request, { promptFile, parentModel: options.parentModel }),
+				...(filteredAgentDir ? ["--agent-dir", filteredAgentDir] : []),
 				...(options.extraArgs ?? []),
 			];
 			const pending = new Map<string, (response: RpcRecord) => void>();
@@ -225,7 +263,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 						return;
 					}
 					case "agent_settled": {
-						void settle(record.aborted === true);
+						void settleOrWaitForNested(record.aborted === true);
 						return;
 					}
 					case "extension_error": {
@@ -234,6 +272,64 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 						return;
 					}
 				}
+			};
+
+			/**
+			 * A child that delegates is not finished when its first turn ends: its
+			 * nested Tasks deliver into its own session, which starts another turn,
+			 * and only that turn carries the child's real answer.
+			 */
+			let heldForNested = false;
+			const settleOrWaitForNested = (aborted: boolean): void => {
+				const ledgerFile = ledgerPath(request.sessionDir, request.task.id);
+				const liveTasks = () =>
+					(readLedger(ledgerFile)?.tasks ?? []).filter((nested) => nested.state === "running" || nested.state === "queued");
+
+				const finish = () => {
+					if (holdTimer) clearInterval(holdTimer);
+					holdTimer = undefined;
+					void settle(aborted);
+				};
+
+				const waiting = liveTasks();
+				if (waiting.length === 0) {
+					// After holding, the child's follow-up turn is the delivery: this
+					// agent_settled is that turn ending, so its answer is now current.
+					if (heldForNested) {
+						finish();
+						return;
+					}
+					// Otherwise one beat of grace, in case a nested Task just finished
+					// and has not reached the ledger yet.
+					setTimeout(() => {
+						if (!stopped && !settled && liveTasks().length === 0) finish();
+					}, 600);
+					return;
+				}
+
+				heldForNested = true;
+				holdSince ||= Date.now();
+				emit({
+					kind: "activity",
+					text: `waiting for ${waiting.length} nested task${waiting.length === 1 ? "" : "s"}`,
+				});
+				if (Date.now() - holdSince > 10 * 60_000) {
+					finish();
+					return;
+				}
+				holdTimer ??= setInterval(() => {
+					if (stopped || settled) {
+						if (holdTimer) clearInterval(holdTimer);
+						holdTimer = undefined;
+						return;
+					}
+					// Keep the activity line honest; the follow-up turn ends the hold.
+					const still = liveTasks();
+					if (still.length > 0) {
+						emit({ kind: "activity", text: `waiting for ${still.length} nested task${still.length === 1 ? "" : "s"}` });
+					}
+					if (Date.now() - holdSince > 10 * 60_000) finish();
+				}, 1000);
 			};
 
 			/** Tokens spent so far, so the Agent List can tick while the child works. */
@@ -290,7 +386,20 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 
 			let proc: ChildProcess;
 			try {
-				proc = spawnChild(invocation.command, args, { cwd: request.cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PI_SUBAGENT_CHILD: "1" } });
+				const depth = Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
+				proc = spawnChild(invocation.command, args, {
+					cwd: request.environment.cwd,
+					stdio: ["pipe", "pipe", "pipe"],
+					env: {
+						...process.env,
+						PI_SUBAGENT_CHILD: "1",
+						PI_SUBAGENT_DEPTH: String((Number.isFinite(depth) ? depth : 0) + 1),
+						// The child publishes its own Task list here, so the Parent can
+						// draw nested rows without a second channel.
+						PI_ATTACH_TASK_ID: request.task.id,
+						PI_ATTACH_LEDGER: ledgerPath(request.sessionDir, request.task.id),
+					},
+				});
 			} catch (error) {
 				finish({ kind: "failed", error: `Could not start the subagent: ${describe(error)}` });
 				return { stop() {} };

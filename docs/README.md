@@ -9,9 +9,8 @@ Start with the behaviour, then the decisions behind it.
 
 | Document | What it covers |
 |---|---|
-| [agents.md](./agents.md) | Bundled `Explore` and `general-purpose` definitions, frontmatter fields, precedence, model roles and budget |
+| [agents.md](./agents.md) | Bundled definitions, frontmatter fields, per-agent limits, worktrees, nesting, model roles and budget |
 | [ui.md](./ui.md) | The UI contract: Agent List, Subagent view, Parent transcript, `/agents`, mouse, keys, and every `config.json` key |
-| [v2.md](./v2.md) | The v2 plan: the environment seam, per-agent limits, worktree isolation, and why nesting stays blocked |
 | [adr/](./adr/) | Decision records |
 | [../GLOSSARY.md](../GLOSSARY.md) | The domain language used across all of the above |
 
@@ -26,6 +25,20 @@ Start with the behaviour, then the decisions behind it.
 7. [0007](./adr/0007-finished-subagents-leave-the-agent-list.md) — finished Subagents leave the Agent List
 8. [0008](./adr/0008-finished-subagents-resume-in-their-own-session.md) — resume continues the child session
 9. [0009](./adr/0009-model-choice-is-layered.md) — model choice is layered, with roles
+10. [0010](./adr/0010-worktrees-are-opt-in-and-own-their-lifecycle.md) — worktrees are opt-in and own their lifecycle
+11. [0011](./adr/0011-per-agent-limits-are-declared-in-the-agent-file.md) — per-agent limits are declared in the agent file
+12. [0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md) — nesting: a depth limit, a visible tree, and a wait
+
+## Deliberately not built
+
+Each of these is a decision, not an omission, and the ADRs carry the reasoning:
+
+- **Automatic merging** of a worktree branch — the Delivery gives the command; merging is a code judgement ([ADR 0010](./adr/0010-worktrees-are-opt-in-and-own-their-lifecycle.md)).
+- **Detached Subagents** that outlive their Parent — needs a supervisor process.
+- **Foreground Tasks** — a blocking `task` would change the turn contract.
+- **Per-agent MCP credentials** — servers are filtered by connection, not re-credentialed ([ADR 0011](./adr/0011-per-agent-limits-are-declared-in-the-agent-file.md)).
+- **Memory as a store** — `memory` is file contents in the prompt, not a searchable history.
+- **Shared budgets across a nested tree** — concurrency and `maxTokensPerTask` are per registry ([ADR 0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md)).
 
 ## Running the tests
 

@@ -59,3 +59,15 @@ _Avoid_: limit, quota, cap
 ## Not in this context
 
 **Pane**, **tab**, **window**, **popup**: the extension never asks a terminal multiplexer to create one. Views are drawn by Pi.
+
+## Worktree
+
+The git checkout a Task runs in when isolation is on: one per Task, under `<git common dir>/pi-attach/worktrees/<taskId>`, on its own `pi-attach/…` branch. Distinct from the Parent's working directory, which a Worktree Task never touches. See [environment](./docs/adr/0010-worktrees-are-opt-in-and-own-their-lifecycle.md).
+
+## Limits
+
+The bounds and capabilities an agent file declares for its Subagent — turns, effort, skills, MCP servers, hooks, memory, context files — merged with `agentLimits` from config and validated before launch.
+
+## Depth
+
+How many Subagents deep a session is. The Parent is `0`; a Task's Subagent is `1`. `nesting.maxDepth` (default `1`) is the point at which `task` is not registered.

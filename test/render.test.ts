@@ -280,3 +280,18 @@ test("the layout maps every line to the row the mouse would hit", () => {
 	assert.match(overflow.lines.at(-1) ?? "", /\+3 more/);
 	assert.deepEqual(overflow.hit.slice(0, 3), ["main", "sa-0", "sa-1"]);
 });
+
+test("nested rows indent, mark their Parent with a count, and are not clickable", () => {
+	const parent = task({ id: "sa-parent", name: "Write the docs", descendants: 0 } as Partial<Task>);
+	const rows: AgentRow[] = [
+		{ kind: "main", selected: false, active: true },
+		{ kind: "task", task: parent, selected: false, active: false, descendants: 1 },
+		{ kind: "task", task: task({ id: "sa-kid", agent: "Explore", name: "Find the ADRs" }), selected: false, depth: 1 },
+	];
+	const layout = agentListLayout(rows, { width: 200, now: 2_000, maxRows: 8, env });
+	const text = layout.lines.join("\n");
+	assert.match(text, /\(\+1\)/, "the Parent row counts its descendants");
+	assert.match(text, /└/, "the nested Task is drawn under its Parent");
+	assert.equal(layout.hit[1], "sa-parent");
+	assert.equal(layout.hit[2], null, "a nested row has no click target: its transcript is in another process");
+});

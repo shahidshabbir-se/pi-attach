@@ -1,4 +1,5 @@
-import type { AgentDefinition } from "./agents.ts";
+import type { AgentDefinition, LaunchLimits } from "./agents.ts";
+import { inheritEnvironment, type TaskEnvironment } from "./environment.ts";
 import { capForModel } from "./limits.ts";
 import { formatActivity } from "./render.ts";
 
@@ -55,6 +56,16 @@ export interface Task {
 	model?: string;
 	/** Model role the Parent asked for, kept until the Task is launched. */
 	requestedModel?: string;
+	/** Run this Task in its own git worktree, overriding the agent's own choice. */
+	isolate?: boolean;
+	/** The bounds this Task launched with, so the registry can enforce the turn cap. */
+	limits?: LaunchLimits;
+	/** Where the Task ran. */
+	environmentKind?: "inherit" | "worktree";
+	/** The branch the worktree checked out, for display and resume. */
+	worktreeBranch?: string;
+	/** Lines the environment reports at release: branch, changes, how to merge. */
+	environmentNote?: string[];
 	stopRequested?: boolean;
 	/** Set by replay when the recorded transcript file is gone. */
 	transcriptMissing?: boolean;
@@ -80,7 +91,12 @@ export interface LaunchRequest {
 	/** Resolved model for the child; undefined inherits the Parent's. */
 	model?: string;
 	sessionDir: string;
-	cwd: string;
+	/** The Parent's own directory, where user-level config is resolved from. */
+	parentCwd: string;
+	/** Where the child runs, and what happens to that place afterwards. */
+	environment: TaskEnvironment;
+	/** Bounds from the agent file and config, already validated. */
+	limits: LaunchLimits;
 	emit(event: ChildEvent): void;
 }
 
@@ -119,8 +135,13 @@ export interface TaskRegistryOptions {
 	resolveModel?(agent: AgentDefinition, requested?: string): string | undefined;
 	/** Stop a Task that spends more than this many tokens. */
 	maxTokensPerTask?: number;
+	/** Validate and merge an agent's limits. An error fails the Task before launch. */
+	resolveLimits?(agent: AgentDefinition): { limits: LaunchLimits } | { error: string };
+	/** Create the place this Task runs in. Throwing fails the Task before launch. */
+	createEnvironment?(task: Readonly<Task>, agent: AgentDefinition): TaskEnvironment;
 	/** Directory the Subagent's session file is written to. */
 	sessionDir: string;
+	/** The Parent's directory, used when no environment factory is given. */
 	cwd: string;
 	now?: () => number;
 	/** Called whenever a Task's state or transcript changes, so the UI can repaint. */
@@ -160,6 +181,9 @@ export function deliveryText(task: Task): string {
 		lines.push("", answer || "(no output)");
 	}
 
+	const environment = task.environmentNote ?? [];
+	if (environment.length > 0) lines.push("", ...environment);
+
 	return capForModel(lines.join("\n")).text;
 }
 
@@ -178,6 +202,7 @@ function outcomeWord(state: TaskState): string {
 export class TaskRegistry {
 	private readonly tasks = new Map<string, Task>();
 	private readonly handles = new Map<string, LaunchHandle>();
+	private readonly environments = new Map<string, TaskEnvironment>();
 	private readonly options: TaskRegistryOptions;
 	private readonly now: () => number;
 
@@ -187,7 +212,7 @@ export class TaskRegistry {
 	}
 
 	/** Admit a Task. Starts it when a slot is free, otherwise queues it. */
-	start(agentName: string, prompt: string, name?: string, requestedModel?: string): StartResult {
+	start(agentName: string, prompt: string, name?: string, requestedModel?: string, isolate?: boolean): StartResult {
 		const agent = this.options.resolveAgent(agentName);
 		if (!agent) {
 			return { ok: false, error: `Unknown agent "${agentName}". Check the configured agent definitions.` };
@@ -203,6 +228,7 @@ export class TaskRegistry {
 			prompt,
 			state: "queued",
 			createdAt: this.now(),
+			isolate,
 			transcript: [{ kind: "prompt", text: prompt }],
 		};
 		this.tasks.set(id, task);
@@ -339,6 +365,27 @@ export class TaskRegistry {
 			return;
 		}
 
+		const resolved = this.options.resolveLimits?.(agent) ?? { limits: {} };
+		if ("error" in resolved) {
+			task.error = resolved.error;
+			this.settle(task, "failed");
+			return;
+		}
+
+		let environment: TaskEnvironment;
+		try {
+			environment = this.options.createEnvironment?.(snapshot(task), agent) ?? inheritEnvironment(this.options.cwd);
+		} catch (error) {
+			task.error = error instanceof Error ? error.message : String(error);
+			this.settle(task, "failed");
+			return;
+		}
+
+		task.limits = resolved.limits;
+		task.environmentKind = environment.kind;
+		task.worktreeBranch = environment.branch;
+		this.environments.set(task.id, environment);
+
 		task.state = "running";
 		task.startedAt = this.now();
 		task.model = this.options.resolveModel?.(agent, task.requestedModel);
@@ -349,7 +396,9 @@ export class TaskRegistry {
 				task: snapshot(task),
 				agent,
 				sessionDir: this.options.sessionDir,
-				cwd: this.options.cwd,
+				parentCwd: this.options.cwd,
+				environment,
+				limits: resolved.limits,
 				resumeSessionFile: task.resumeFrom,
 				model: task.model,
 				emit: (event) => this.apply(task, event),
@@ -421,6 +470,11 @@ export class TaskRegistry {
 					this.stop(task.id, `token budget of ${budget.toLocaleString()} exceeded (${tokens.toLocaleString()} spent)`);
 					return;
 				}
+				const turnCap = task.limits?.maxTurns;
+				if (turnCap !== undefined && (task.usage?.turns ?? 0) >= turnCap) {
+					this.stop(task.id, `turn limit of ${turnCap} reached`);
+					return;
+				}
 				break;
 			}
 			case "settled":
@@ -450,6 +504,18 @@ export class TaskRegistry {
 		task.endedAt = this.now();
 		task.activity = undefined;
 		this.handles.delete(task.id);
+
+		// The environment is released before the Delivery is built, so its
+		// branch and diffstat are part of what the Parent reads.
+		const environment = this.environments.get(task.id);
+		this.environments.delete(task.id);
+		if (environment) {
+			try {
+				task.environmentNote = environment.release(state).note;
+			} catch (error) {
+				task.environmentNote = [`Could not reclaim the environment: ${error instanceof Error ? error.message : String(error)}`];
+			}
+		}
 		this.options.onUpdate?.();
 		this.pruneFinished();
 		this.options.onTerminal?.(snapshot(task));

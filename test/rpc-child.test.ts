@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ledgerPath, writeLedger } from "../src/ledger.ts";
 import { test } from "node:test";
 import type { AgentDefinition } from "../src/agents.ts";
-import { childArgs, createLineSplitter } from "../src/rpc-child.ts";
-import type { LaunchRequest, Task } from "../src/tasks.ts";
+import { inheritEnvironment } from "../src/environment.ts";
+import { childArgs, createLineSplitter, createRpcLauncher } from "../src/rpc-child.ts";
+import type { LaunchLimits, LaunchRequest, Task } from "../src/tasks.ts";
 
-const request = (agent: Partial<AgentDefinition> = {}): LaunchRequest => {
+const request = (agent: Partial<AgentDefinition> = {}, limits: LaunchLimits = {}): LaunchRequest => {
 	const task: Task = {
 		id: "sa-1",
 		agent: "explore",
@@ -18,7 +24,9 @@ const request = (agent: Partial<AgentDefinition> = {}): LaunchRequest => {
 		task,
 		agent: { name: "explore", description: "", systemPrompt: "Explore.", extensions: "inherit", source: "builtin", ...agent },
 		sessionDir: "/sessions/project/subagents",
-		cwd: "/work",
+		parentCwd: "/work",
+		environment: inheritEnvironment("/work"),
+		limits,
 		emit() {},
 	};
 };
@@ -77,4 +85,199 @@ test("tool selection and the extension opt-out are passed through", () => {
 	const inherited = childArgs(request(), { promptFile: "/p" });
 	assert.ok(!inherited.includes("--tools"));
 	assert.ok(!inherited.includes("--no-extensions"));
+});
+
+/** The value that follows a flag, so a test reads like the command line. */
+function valueOf(args: string[], flag: string): string | undefined {
+	const index = args.indexOf(flag);
+	return index === -1 ? undefined : args[index + 1];
+}
+
+function allValues(args: string[], flag: string): string[] {
+	const values: string[] = [];
+	args.forEach((arg, index) => {
+		if (arg === flag) values.push(args[index + 1]!);
+	});
+	return values;
+}
+
+test("no limits means no extra flags", () => {
+	const args = childArgs(request(), { promptFile: "/p.md" });
+	assert.equal(valueOf(args, "--thinking"), undefined);
+	assert.equal(args.includes("--no-skills"), false);
+	assert.equal(args.includes("--no-mcp"), false);
+	assert.equal(args.includes("--no-context-files"), false);
+	assert.equal(args.includes("--extension"), false);
+});
+
+test("effort, skills, context and hooks become child flags", () => {
+	const args = childArgs(request({}, { effort: "high", skills: ["skills/review", "skills/wiki.md"], contextFiles: "none", hooks: ["hooks/guard.ts"] }), {
+		promptFile: "/p.md",
+	});
+	assert.equal(valueOf(args, "--thinking"), "high");
+	assert.deepEqual(allValues(args, "--skill"), ["skills/review", "skills/wiki.md"]);
+	assert.equal(args.includes("--no-context-files"), true);
+	assert.deepEqual(allValues(args, "--extension"), ["hooks/guard.ts"]);
+});
+
+test("skills: none and mcpServers: none disable both entirely", () => {
+	const args = childArgs(request({}, { skills: "none", mcpServers: "none" }), { promptFile: "/p.md" });
+	assert.equal(args.includes("--no-skills"), true);
+	assert.equal(args.includes("--no-mcp"), true);
+	assert.equal(args.includes("--skill"), false);
+});
+
+test("an explicit MCP list is filtered by agent directory at launch, not by flags", () => {
+	const args = childArgs(request({}, { mcpServers: ["wanted"] }), { promptFile: "/p.md" });
+	assert.equal(args.includes("--no-mcp"), false);
+	assert.equal(args.includes("--exclude-tools"), false, "the server never connects, so no tool patterns are needed");
+	assert.equal(args.includes("--agent-dir"), false, "the mirrored directory is added by launch(), after it is built");
+});
+
+test("a resumed child keeps its session and does not repeat the system prompt", () => {
+	const resumed = { ...request(), resumeSessionFile: "/sessions/child.jsonl" };
+	const args = childArgs(resumed, { promptFile: "/p.md" });
+	assert.equal(valueOf(args, "--session"), "/sessions/child.jsonl");
+	assert.equal(args.includes("--append-system-prompt"), false);
+	assert.equal(args.includes("--session-dir"), false);
+});
+
+class FakeStream extends EventEmitter {
+	setEncoding() {}
+}
+
+class FakeChild extends EventEmitter {
+	stdout = new FakeStream();
+	stderr = new FakeStream();
+	stdin = { write: () => true, end: () => {} };
+	pid = 4242;
+	exitCode: number | null = null;
+	kill() {}
+}
+
+test("launching with an MCP list gives the child a filtered agent directory, and removes it after exit", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-mcp-launch-"));
+	const agentDir = join(root, "agent");
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { alpha: { command: "node" }, beta: { command: "node" } } }));
+
+	let spawned: { args: string[]; cwd?: string } | undefined;
+	const fake = new FakeChild();
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		agentDir,
+		spawnChild: ((_command: string, args: string[], options: { cwd?: string }) => {
+			spawned = { args, cwd: options.cwd };
+			return fake;
+		}) as never,
+	});
+
+	const request = { ...requestBase(root), limits: { mcpServers: ["alpha"] } };
+	const handle = launcher.launch(request);
+	try {
+		assert.ok(spawned, "the child was spawned");
+		const index = spawned!.args.indexOf("--agent-dir");
+		assert.notEqual(index, -1, "the mirror is passed as --agent-dir");
+		const mirror = spawned!.args[index + 1]!;
+		assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(mirror, "mcp.json"), "utf-8")).mcpServers), ["alpha"]);
+		assert.equal(spawned!.cwd, request.environment.cwd);
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+function requestBase(dir: string): LaunchRequest {
+	return {
+		task: {
+			id: "sa-mcp1",
+			agent: "explore",
+			title: "Check MCP",
+			prompt: "Check MCP",
+			state: "running",
+			createdAt: 0,
+			transcript: [],
+		},
+		agent: { name: "explore", description: "", systemPrompt: "Explore.", extensions: "inherit", source: "builtin" },
+		sessionDir: join(dir, "sessions"),
+		parentCwd: dir,
+		environment: inheritEnvironment(dir),
+		limits: {},
+		emit() {},
+	};
+}
+
+function holdFixture(): { root: string; sessionDir: string; fake: FakeChild; events: string[]; answers: string[] } {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-hold-"));
+	const sessionDir = join(root, "sessions");
+	mkdirSync(sessionDir, { recursive: true });
+	const fake = new FakeChild();
+	const events: string[] = [];
+	const answers: string[] = [];
+	fake.stdin.write = (line: string) => {
+		const command = JSON.parse(line) as { type: string; id?: string };
+		if (command.type === "get_last_assistant_text") {
+			fake.stdout.emit(
+				"data",
+				`${JSON.stringify({ type: "response", id: command.id, success: true, data: { text: "final answer" } })}\n`,
+			);
+		}
+		if (command.type === "get_session_stats") {
+			fake.stdout.emit("data", `${JSON.stringify({ type: "response", id: command.id, success: true, data: {} })}\n`);
+		}
+		return true;
+	};
+	return { root, sessionDir, fake, events, answers };
+}
+
+function ledgerWith(sessionDir: string, taskId: string, state: "running" | "done"): void {
+	writeLedger(ledgerPath(sessionDir, taskId), {
+		taskId: "sa-child",
+		depth: 1,
+		updatedAt: Date.now(),
+		tasks: [{ id: "sa-nested", agent: "Explore", name: "List files", state }],
+	});
+}
+
+test("a child that delegated is not settled until its nested Task's turn ends", async () => {
+	const { root, sessionDir, fake, events } = holdFixture();
+	const taskId = "sa-child";
+	ledgerWith(sessionDir, taskId, "running");
+
+	const request = { ...requestBase(root), task: { ...requestBase(root).task, id: taskId } };
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+	});
+	launcher.launch({ ...request, emit: (event) => events.push(event.kind === "activity" ? `activity:${event.text}` : event.kind) });
+
+	fake.stdout.emit("data", `${JSON.stringify({ type: "agent_settled" })}\n`);
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(events.includes("settled"), false, "the first turn's end is not the Task's end");
+	assert.ok(events.some((event) => event.startsWith("activity:waiting for 1 nested task")), "the wait is visible");
+
+	// The nested Task finishes; the child's own follow-up turn is the delivery.
+	ledgerWith(sessionDir, taskId, "done");
+	fake.stdout.emit("data", `${JSON.stringify({ type: "agent_settled" })}\n`);
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(events.filter((event) => event === "settled").length, 1, "settles once, after the follow-up turn");
+
+	rmSync(root, { recursive: true, force: true });
+});
+
+test("a child with no ledger settles after a short grace", async () => {
+	const { root, fake, events } = holdFixture();
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+	});
+	launcher.launch({ ...requestBase(root), emit: (event) => events.push(event.kind) });
+
+	fake.stdout.emit("data", `${JSON.stringify({ type: "agent_settled" })}\n`);
+	await new Promise((resolve) => setTimeout(resolve, 900));
+	assert.equal(events.filter((event) => event === "settled").length, 1);
+
+	rmSync(root, { recursive: true, force: true });
 });
