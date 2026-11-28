@@ -1,6 +1,6 @@
 # pi-attach
 
-**Subagents for Pi you can attach to.** Delegate work, then step into the running agent's own Pi conversation — live transcript, native tool cards, steering, resume — without leaving the terminal.
+**Subagents for Pi you can attach to, with git worktree isolation.** Delegate work, then step into the running agent's own Pi conversation — live transcript, native tool cards, steering, resume — without leaving the terminal. Writing agents can work on their own branches, keeping changes separate until you're ready to merge.
 
 ![pi-attach demo: delegate a task, attach to it, steer it, and read the delivery](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/demo.gif)
 
@@ -16,6 +16,8 @@ Then just ask for help:
 
 Most manage agents as rows in a dashboard. pi-attach treats a Subagent as a **whole Pi session you can walk into**. Attach and you get exactly what the child sees: its prompt, its Markdown, its tool output, its usage — rendered by Pi's own components, so it looks like Pi, not a re-implementation. Type while it runs and your message steers it. Type after it finishes and it resumes the same session, with everything it already learned.
 
+Writing agents can also work in **isolated git worktrees**, each on its own branch. The delivery reports the changes and a merge command, so you can review and integrate the work when you're ready. Worktrees isolate the working directory, not absolute-path writes; they are not a sandbox.
+
 No tmux. No panes. No overlay. It is drawn by Pi and works in any terminal.
 
 | | pi-attach |
@@ -26,7 +28,7 @@ No tmux. No panes. No overlay. It is drawn by Pi and works in any terminal.
 | Resume | `--session <file>` on the finished child |
 | Sessions | children write to `<parent session>/subagents`, so `/resume` stays clean |
 | Rendering | Pi's `UserMessageComponent`, Markdown, `ToolExecutionComponent` |
-| Writes | opt-in git worktree per Task, on its own branch, with a merge command in the Delivery |
+| Worktrees | Isolated checkout and branch per writing Task; delivery includes changes and a merge command |
 | Limits | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent |
 
 ## Tools
