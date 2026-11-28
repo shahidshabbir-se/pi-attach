@@ -29,16 +29,6 @@ No tmux. No panes. No overlay. It is drawn by Pi and works in any terminal.
 | Writes | opt-in git worktree per Task, on its own branch, with a merge command in the Delivery |
 | Limits | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent |
 
-## Screens
-
-![Two running tasks with live tokens](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-list.png)
-
-![Attached to a running agent: its own header, its worktree branch, its prompt and tool cards](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-steer.png)
-
-![The delivery, naming the branch, the new files and the merge command](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-delivery.png)
-
-![The /agents picker, listing live and finished tasks with time and tokens](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/screenshot-agents.png)
-
 ## Tools
 
 The parent model gets one tool:
