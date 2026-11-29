@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CustomEditor, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Key, Markdown, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
+import { Box, Container, Key, Markdown, MouseRegion, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { BUILTIN_AGENTS, discoverAgents, formatRoster, resolveLimits, type AgentDefinition } from "./src/agents.ts";
 import { loadConfig, resolveModel } from "./src/config.ts";
@@ -838,16 +838,22 @@ export default function (pi: ExtensionAPI) {
 		});
 		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
 		box.addChild(new Text(headline, 0, 0));
-		if (!options.expanded) return box;
-		const content =
-			typeof message.content === "string"
-				? message.content
-				: message.content
-						.filter((item) => item.type === "text")
-						.map((item) => item.text ?? "")
-						.join("\n");
-		box.addChild(new Text(`\n${content}`, 0, 0));
-		return box;
+		if (options.expanded) {
+			const content =
+				typeof message.content === "string"
+					? message.content
+					: message.content
+							.filter((item) => item.type === "text")
+							.map((item) => item.text ?? "")
+							.join("\n");
+			box.addChild(new Text(`\n${content}`, 0, 0));
+		}
+		return new MouseRegion(box, (event) => {
+			if (event.type !== "click" || event.button !== "left" || !lastContext) return;
+			const ui = lastContext.ui;
+			ui.setToolsExpanded(!ui.getToolsExpanded());
+			return { handled: true };
+		});
 	});
 
 	// ------------------------------------------------------------- lifecycle

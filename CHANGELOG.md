@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.2.3] - 2026-11-28
+
+- Fix arrow-key navigation in `/agents` while tasks are running.
+- Click a completed delivery in fullscreen mode to toggle tool-output expansion.
+
 ## [0.2.2] - 2026-11-28
 
 - Improve agent navigation with stable selection, contextual hints, and native selected-row highlighting.
