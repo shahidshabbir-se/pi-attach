@@ -291,13 +291,13 @@ export function agentListLayout(
 }
 
 /**
- * The Subagent transcript shown while Attached. The first two lines are the
- * header and its rule; the rest is the conversation.
+ * The Attach view's header and rule. Kept separate from `attachedLines` so a
+ * repaint can refresh the clock and spinner without rendering the transcript.
  */
-export function attachedLines(
+export function attachedHeader(
 	task: Task,
-	options: { width: number; env: RenderEnv; maxItems?: number; now?: number; spin?: number; glyphs?: Glyphs; frames?: string[] },
-): string[] {
+	options: { width: number; env: RenderEnv; now?: number; spin?: number; glyphs?: Glyphs; frames?: string[] },
+): [string, string] {
 	const { width, env } = options;
 	const now = options.now ?? Date.now();
 	const reference = task.startedAt ?? task.createdAt;
@@ -308,8 +308,22 @@ export function attachedLines(
 	);
 	const meta = env.style.fg("dim", `${STATE_WORD[task.state]} · ${formatElapsed(Math.max(0, (task.endedAt ?? now) - reference))}`);
 	const agentName = env.style.fg("accent", env.style.bold(task.agent));
-	const lines = [env.fit(`${glyph} ${agentName} ${env.style.fg("dim", "·")} ${task.name || task.title} ${env.style.fg("dim", "—")} ${meta}`, width)];
-	lines.push(env.fit(env.style.fg("borderMuted", "─".repeat(Math.max(0, width))), width));
+	return [
+		env.fit(`${glyph} ${agentName} ${env.style.fg("dim", "·")} ${task.name || task.title} ${env.style.fg("dim", "—")} ${meta}`, width),
+		env.fit(env.style.fg("borderMuted", "─".repeat(Math.max(0, width))), width),
+	];
+}
+
+/**
+ * The Subagent transcript shown while Attached. The first two lines are the
+ * header and its rule; the rest is the conversation.
+ */
+export function attachedLines(
+	task: Task,
+	options: { width: number; env: RenderEnv; maxItems?: number; now?: number; spin?: number; glyphs?: Glyphs; frames?: string[] },
+): string[] {
+	const { width, env } = options;
+	const lines = attachedHeader(task, options);
 
 	if (task.transcriptMissing) {
 		lines.push(env.fit(env.style.fg("warning", "Transcript file is missing; nothing to show."), width));

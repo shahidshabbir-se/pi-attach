@@ -6,6 +6,7 @@ import {
 	deliveryHeadline,
 	formatActivity,
 	stateGlyph,
+	attachedHeader,
 	attachedLines,
 	formatElapsed,
 	formatToolCall,
@@ -130,6 +131,38 @@ test("the Attach view shows the prompt, output, tools, and a way back", () => {
 	assert.match(text, /Found three entry points\./);
 	assert.match(text, /running/);
 	assert.match(text, /working/);
+});
+
+test("the Attach header renders without touching the transcript", () => {
+	let markdownCalls = 0;
+	let toolCalls = 0;
+	let wrapCalls = 0;
+	const guarded: RenderEnv = {
+		...env,
+		wrap: (text, width) => {
+			wrapCalls++;
+			return env.wrap(text, width);
+		},
+		markdown: (text) => {
+			markdownCalls++;
+			return text.split("\n");
+		},
+		tool: () => {
+			toolCalls++;
+			return [];
+		},
+	};
+	const long = task({
+		transcript: Array.from({ length: 500 }, (_, index) => ({ kind: "assistant" as const, text: `answer ${index}` })),
+	});
+	const header = attachedHeader(long, { width: 120, env: guarded, now: 5_000 });
+
+	assert.equal(header.length, 2);
+	assert.match(header[0] ?? "", /explore/i);
+	assert.match(header[1] ?? "", /─/);
+	assert.equal(markdownCalls, 0, "the header must not render Markdown");
+	assert.equal(toolCalls, 0, "the header must not render tool cards");
+	assert.equal(wrapCalls, 0, "the header must not wrap transcript text");
 });
 
 test("a finished Attach view stops advertising the stop key", () => {

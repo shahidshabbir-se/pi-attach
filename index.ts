@@ -13,7 +13,8 @@ import { isKeyRelease, ListSelection } from "./src/keys.ts";
 import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
 import { replayTasks } from "./src/replay.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
-import { agentLabel, agentListLayout, agentListLines, pickerLine, attachedLines, deliveryHeadline, launchLine, stateGlyph, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
+import { createAttachedTranscript } from "./src/transcript-view.ts";
+import { agentLabel, agentListLayout, agentListLines, pickerLine, deliveryHeadline, launchLine, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
 import { TaskRegistry, taskTitle, type Delivery, type Task, type TaskState } from "./src/tasks.ts";
 
 const WIDGET_KEY = "subagents";
@@ -98,8 +99,10 @@ export default function (pi: ExtensionAPI) {
 	let sessionDir = "";
 	/** Parent mode: cached reads of each child's published Task list. */
 	const ledgers = new LedgerCache();
-	/** Bumped on every state change so cached renders know they are stale. */
+	/** Bumped on every repaint so the Agent List knows its cached render is stale. */
 	let version = 0;
+	/** Bumped only when the viewed Task's body changes, never by navigation or clocks. */
+	let transcriptRevision = 0;
 	let spin = 0;
 	let spinner: ReturnType<typeof setInterval> | undefined;
 	let lastHint = "";
@@ -296,7 +299,10 @@ export default function (pi: ExtensionAPI) {
 				parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
 				onDialog: forwardDialog,
 			}),
-			onUpdate: () => {
+			onUpdate: (changed) => {
+				// A repaint is cheap; rebuilding the attached transcript is not. Only
+				// invalidate it for the Task being viewed (or an adopt, which has none).
+				if (!changed || changed.id === activeTaskId) transcriptRevision++;
 				selection.index(taskIds());
 				repaint();
 				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
@@ -405,33 +411,21 @@ export default function (pi: ExtensionAPI) {
 					const selector: Component = {
 						render(width: number): readonly string[] {
 							if (!screenSwap) {
-								let built: Container | undefined;
-								let builtVersion = -1;
-								let builtExpanded: boolean | undefined;
-
 								const line = (text: string): Component => ({
 									render: (w: number) => [truncateToWidth(text, w)],
 									invalidate() {},
 								});
 
-								const buildTranscript = (task: Task): Container => {
-									const env = renderEnv(theme);
+								const buildBody = (task: Task, expanded: boolean): Container => {
 									const container = new Container();
-									const header = attachedLines(task, {
-										width: 200,
-										env,
-										spin,
-										glyphs: config.glyphs,
-										frames: config.animation.frames,
-									})[0];
-									if (header) container.addChild(line(header));
-									if (task.environmentKind === "worktree" && task.worktreeBranch) {
-										container.addChild(line(theme.fg("dim", `worktree ${task.worktreeBranch}`)));
+									if (task.transcriptMissing) {
+										container.addChild(line(theme.fg("warning", "Transcript file is missing; nothing to show.")));
+										return container;
 									}
-									container.addChild({
-										render: (w: number) => [theme.fg("borderMuted", "─".repeat(Math.max(0, w)))],
-										invalidate() {},
-									});
+									if (task.state === "queued") container.addChild(line(theme.fg("dim", "Queued; it starts when a slot frees up.")));
+									if (task.transcript.length === 0 && task.state !== "queued") {
+										container.addChild(line(theme.fg("dim", "Waiting for output…")));
+									}
 
 									for (const item of task.transcript) {
 										if (item.kind === "prompt" || item.kind === "steering") {
@@ -458,7 +452,7 @@ export default function (pi: ExtensionAPI) {
 											tool.markExecutionStarted();
 											tool.setArgsComplete();
 											if (item.toolResult) tool.updateResult(item.toolResult, item.toolPartial);
-											tool.setExpanded(ctx.ui.getToolsExpanded());
+											tool.setExpanded(expanded);
 											container.addChild(tool);
 											continue;
 										}
@@ -473,33 +467,19 @@ export default function (pi: ExtensionAPI) {
 										container.addChild(new Spacer(1));
 										container.addChild(line(theme.fg("dim", usage)));
 									}
-									if (task.state === "running") {
-										container.addChild(new Spacer(1));
-										container.addChild(
-											line(
-												`${theme.fg("accent", stateGlyph("running", { spin, glyphs: config.glyphs, frames: config.animation.frames }))} ${theme.fg("dim", task.activity ?? "working")}`,
-											),
-										);
-									}
 									return container;
 								};
 
-								const transcript: Component = {
-									render: (w: number) => {
-										const task = activeTaskId ? registry?.get(activeTaskId) : undefined;
-										if (!task) return [];
-										const expanded = ctx.ui.getToolsExpanded();
-										if (!built || builtVersion !== version || builtExpanded !== expanded) {
-											built = buildTranscript(task);
-											builtVersion = version;
-											builtExpanded = expanded;
-										}
-										return built.render(w);
-									},
-									invalidate() {
-										builtVersion = -1;
-									},
-								};
+								const transcript = createAttachedTranscript({
+									getTask: () => (activeTaskId ? registry?.get(activeTaskId) : undefined),
+									getExpanded: () => ctx.ui.getToolsExpanded(),
+									getRevision: () => transcriptRevision,
+									env: () => renderEnv(theme),
+									buildBody,
+									spin: () => spin,
+									glyphs: config.glyphs,
+									frames: config.animation.frames,
+								});
 								screenSwap = createScreenSwap(tui, selector, transcript);
 							}
 							const focused = navMode;
@@ -652,6 +632,7 @@ export default function (pi: ExtensionAPI) {
 		if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
 		else parentDraft = ctx.ui.getEditorText();
 		activeTaskId = task.id;
+		transcriptRevision++;
 		ctx.ui.setEditorText(childDrafts.get(task.id) ?? "");
 		navMode = false;
 		ctx.ui.setWidget("subagents-view", childHint(ctx, task), { placement: "aboveEditor" });

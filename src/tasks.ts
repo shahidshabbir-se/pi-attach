@@ -145,7 +145,7 @@ export interface TaskRegistryOptions {
 	cwd: string;
 	now?: () => number;
 	/** Called whenever a Task's state or transcript changes, so the UI can repaint. */
-	onUpdate?: () => void;
+	onUpdate?: (task?: Task) => void;
 	onDelivery?: (delivery: Delivery) => void;
 	/** Called when a Task reaches a terminal state, so the outcome can be persisted. */
 	onTerminal?: (task: Readonly<Task>) => void;
@@ -243,7 +243,7 @@ export class TaskRegistry {
 		if (!task || task.state !== "running" || !handle?.steer) throw new Error("This Subagent is not running or cannot receive messages.");
 		await handle.steer(message, this.options.messageMode ?? "steer");
 		task.transcript.push({ kind: "steering", text: message });
-		this.options.onUpdate?.();
+		this.options.onUpdate?.(task);
 	}
 
 	/**
@@ -389,7 +389,7 @@ export class TaskRegistry {
 		task.state = "running";
 		task.startedAt = this.now();
 		task.model = this.options.resolveModel?.(agent, task.requestedModel);
-		this.options.onUpdate?.();
+		this.options.onUpdate?.(task);
 
 		try {
 			const handle = this.options.launcher.launch({
@@ -488,7 +488,7 @@ export class TaskRegistry {
 				this.settle(task, "failed");
 				return;
 		}
-		this.options.onUpdate?.();
+		this.options.onUpdate?.(task);
 	}
 
 	private partialOutput(task: Task): string {
@@ -516,7 +516,7 @@ export class TaskRegistry {
 				task.environmentNote = [`Could not reclaim the environment: ${error instanceof Error ? error.message : String(error)}`];
 			}
 		}
-		this.options.onUpdate?.();
+		this.options.onUpdate?.(task);
 		this.pruneFinished();
 		this.options.onTerminal?.(snapshot(task));
 		this.options.onDelivery?.({

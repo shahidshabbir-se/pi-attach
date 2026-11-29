@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.4] - 2026-11-29
+
+- Improve navigation performance for long subagent transcripts by caching transcript bodies and limiting invalidation to the viewed task.
+
 ## [0.2.3] - 2026-11-28
 
 - Fix arrow-key navigation in `/agents` while tasks are running.
