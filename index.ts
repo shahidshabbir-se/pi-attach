@@ -79,6 +79,7 @@ export default function (pi: ExtensionAPI) {
 	let lastContext: ExtensionContext | undefined;
 	let unsubscribeInput: (() => void) | undefined;
 	let navMode = false;
+	let pickerOpen = false;
 	let activeTaskId: string | undefined;
 	let parentDraft = "";
 	let restoreEditor: (() => void) | undefined;
@@ -691,7 +692,13 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const labels = tasks.map((task) => pickerLine(task, Date.now()));
-			const choice = await ctx.ui.select("Subagents", labels);
+			let choice: string | undefined;
+			pickerOpen = true;
+			try {
+				choice = await ctx.ui.select("Subagents", labels);
+			} finally {
+				pickerOpen = false;
+			}
 			if (!choice) return;
 			const task = tasks[labels.indexOf(choice)];
 			if (task) attach(ctx, task);
@@ -897,6 +904,8 @@ export default function (pi: ExtensionAPI) {
 		if (reaped.length > 0) ctx.ui.notify(`Reaped ${reaped.length} stale subagent worktree${reaped.length === 1 ? "" : "s"}.`, "info");
 
 		unsubscribeInput = ctx.ui.onTerminalInput((data) => {
+			// The picker owns all input, even before the widget's focus guard exists.
+			if (pickerOpen) return undefined;
 			// Kitty-protocol terminals deliver a release event for every press
 			// (`\x1b[...:3B`). Acting on it moves the selection twice per key.
 			if (isKeyRelease(data)) return navMode ? { consume: true } : undefined;

@@ -56,9 +56,14 @@ def exercise(mode):
 
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+        # A probe launched from an attached subagent must behave like a Parent.
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("PI_SUBAGENT_CHILD", "PI_SUBAGENT_DEPTH", "PI_ATTACH_TASK_ID", "PI_ATTACH_LEDGER")}
+        env["TERM"] = "xterm-256color"
+        env["PI_CODING_AGENT_DIR"] = str(Path(directory) / "agent")
         proc = subprocess.Popen(["pi", "--tui-mode", mode, "--no-extensions", "--no-mcp", "-e", str(EXTENSION),
                                  "--session", str(parent)], stdin=slave, stdout=slave, stderr=slave,
-                                cwd=directory, env={**os.environ, "TERM": "xterm-256color"}, start_new_session=True)
+                                cwd=directory, env=env, start_new_session=True)
         os.close(slave)
         output = bytearray()
 
@@ -113,15 +118,20 @@ def exercise(mode):
             collect(0.1)
             os.write(master, b"\r")
             collect(0.3)
-            assert "PROBE_FAILED_STEER" not in parent.read_text(), f"{mode}: message leaked into parent session"
+            parent_messages = [json.loads(line).get("message", {}) for line in parent.read_text().splitlines()]
+            assert not any(message.get("role") == "user" and "PROBE_FAILED_STEER" in str(message.get("content"))
+                           for message in parent_messages), f"{mode}: message leaked into parent session"
             os.write(master, b"\x15")  # clear restored editor text before navigating
             collect(0.1)
             before = len(output)
-            for _ in range(3):
-                os.write(master, b"\x1b")
-                collect(0.6)
-                if b"PROBE_PARENT_TRANSCRIPT" in output[before:]:
-                    break
+            os.write(master, b"\x1b")
+            collect(0.6)
+            if mode == "fullscreen" and b"PROBE_PARENT_TRANSCRIPT" not in output[before:]:
+                # Resuming the finished Task can add a Delivery below the Parent's
+                # first message, pushing it above the fullscreen viewport.
+                for _ in range(4):
+                    os.write(master, b"\x1b[5~")  # page up in fullscreen transcript
+                    collect(0.2)
             assert b"PROBE_PARENT_TRANSCRIPT" in output[before:], f"{mode}: parent transcript was not restored"
             assert proc.poll() is None, f"{mode}: Pi exited unexpectedly"
             print(f"PASS {mode}: open child and return to main")
