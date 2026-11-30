@@ -61,17 +61,33 @@ test("@agent-Name is accepted as an alias, as in Claude Code", () => {
 test("declared agents, including custom ones, are offered case-insensitively", () => {
 	assert.deepEqual(
 		agentMentionItems(agents, "").map((item) => item.value),
-		["@Explore", "@general-purpose", "@reviewer"],
+		["@Explore", "@reviewer", "@general-purpose"],
 	);
 	assert.deepEqual(agentMentionItems(agents, "exp").map((item) => item.value), ["@Explore"]);
 	assert.deepEqual(agentMentionItems(agents, "GENERAL").map((item) => item.value), ["@general-purpose"]);
 	assert.deepEqual(agentMentionItems(agents, "review").map((item) => item.value), ["@reviewer"]);
 	assert.deepEqual(
 		matchingAgents(agents, "findings").map((entry) => entry.name),
-		["reviewer"],
-		"a description match is a fallback when no name matches",
+		[],
+		"agents rank by name prefix; a description word is not a mention",
 	);
+	assert.deepEqual(matchingAgents(agents, "p").map((entry) => entry.name), [], "a mid-name letter is not a prefix");
 	assert.match(agentMentionItems(agents, "")[0]!.description!, /^agent · /);
+});
+
+test("an agent row shows the opening sentence, not the model briefing", () => {
+	const long = [
+		agent(
+			"researcher",
+			"Use this to fetch and read public web pages or URLs. Put the full URL(s) in the prompt along with the question.",
+		),
+	];
+	assert.equal(
+		agentMentionItems(long, "res")[0]!.description,
+		"agent · Use this to fetch and read public web pages or URLs.",
+	);
+	const clipped = [agent("wordy", "A description without sentence breaks that runs on past the width a menu row can show")];
+	assert.ok(agentMentionItems(clipped, "wor")[0]!.description!.length <= 80);
 });
 
 test("agent rows stack above the built-in file suggestions and share their prefix", async () => {
@@ -91,6 +107,13 @@ test("without a matching agent the built-in provider is untouched", async () => 
 	assert.deepEqual(await provider.getSuggestions(["@src/"], 0, 5, { signal: new AbortController().signal }), fileOnly);
 	const none = createAgentMentionProvider(fakeProvider(null), () => agents);
 	assert.equal(await none.getSuggestions(["@zzz"], 0, 4, { signal: new AbortController().signal }), null);
+});
+
+test("a partial filename keeps its own rows and outranks no agent", async () => {
+	const files = { prefix: "@run", items: [{ value: "@run.mjs", label: "run.mjs" }] };
+	const provider = createAgentMentionProvider(fakeProvider(files), () => agents);
+	const result = await provider.getSuggestions(["@run"], 0, 4, { signal: new AbortController().signal });
+	assert.deepEqual(result?.items.map((item) => item.value), ["@run.mjs"]);
 });
 
 test("an exact file with the same value as an agent is not shown twice", async () => {

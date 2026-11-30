@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.2] - 2026-11-30
+
+- The `@` menu ranks agents the way Claude ranks peer mentions: by name prefix, shortest name first, with no description fallback, so a partly typed filename keeps its own rows above unrelated agents. Agent rows now show the description's opening sentence instead of the whole model briefing.
+- Add `explore` and `web-researcher` routing guidance to the `task` tool only when those agents exist in the roster.
+
 ## [0.3.1] - 2026-11-30
 
 - Type `@` in the editor to pick a declared agent. `explore`, `general-purpose` and user agents stack above file suggestions; choosing one inserts `@explore ` and the Parent delegates with its own prompt. `@agent-Explore` is accepted as an explicit alias.

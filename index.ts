@@ -1071,6 +1071,12 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: "Delegate a task to a background subagent and receive a handle",
 		promptGuidelines: [
 			"Use task to delegate a self-contained piece of work; it returns immediately and the result arrives later as a follow-up message.",
+			...(discoverAgents().some((agent) => agent.name.toLowerCase() === "explore")
+				? ["For broad codebase exploration likely to take more than three searches, use explore and specify the search breadth. For a known path or specific symbol, use direct tools."]
+				: []),
+			...(discoverAgents().some((agent) => agent.name.toLowerCase() === "web-researcher")
+				? ["For public pages, use a direct web-fetch tool when available. Otherwise use web-researcher, providing full URLs and the question. Use authenticated integrations for private resources."]
+				: []),
 			"Do not poll or re-delegate a task that is still running: wait for its follow-up message.",
 			"Issue several task calls when the work is independent; they run concurrently.",
 			"Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as \"Inspect ADR files\"; it labels the Task in the interface.",

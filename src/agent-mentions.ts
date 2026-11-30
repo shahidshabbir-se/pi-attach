@@ -1,5 +1,4 @@
 import {
-	fuzzyFilter,
 	type AutocompleteItem,
 	type AutocompleteProvider,
 	type AutocompleteSuggestions,
@@ -9,13 +8,16 @@ import type { AgentDefinition } from "./agents.ts";
 /** How many declared agents a single `@` menu offers. */
 const MAX_AGENT_SUGGESTIONS = 20;
 
+/** The longest agent description a menu row shows before it is clipped. */
+const MAX_AGENT_DESCRIPTION = 72;
+
 /**
  * The instruction that turns an `@Name` mention into delegation. It lives on
  * the `task` tool so the Parent sees it whenever the tool is available, not only
  * while the editor menu happens to be open.
  */
 export const AGENT_MENTION_GUIDELINE =
-	'An agent mention such as @Explore or @agent-Explore selects that declared agent for the task: call task with that agent and write a complete, self-contained prompt from the user\'s request. The mention chooses the agent; it is not the prompt, and you must not answer the request yourself.';
+	'An agent mention such as @explore or @agent-explore selects that declared agent for the task: call task with that agent and write a complete, self-contained prompt from the user\'s request. The mention chooses the agent; it is not the prompt, and you must not answer the request yourself.';
 
 /** Add an explicit parent-facing instruction only for a bare, declared agent mention. */
 export function expandBareAgentMention(text: string, agents: readonly AgentDefinition[]): string | undefined {
@@ -51,17 +53,37 @@ export function findAgentMention(lines: readonly string[], cursorLine: number, c
 	return { query, prefix: `@${raw}` };
 }
 
-/** A token with a path separator is a file mention, even if a description would fuzzy-match it. */
+/** A token with a path separator is a file mention, even if a name would prefix-match it. */
 function looksLikePath(query: string): boolean {
 	return /[\\/]/u.test(query);
 }
 
-/** Agents whose name (or, failing that, description) matches a mention query. */
+/**
+ * One short line for a menu row. Agents carry a written-for-the-model paragraph;
+ * the menu needs the opening sentence, not the briefing.
+ */
+function shortDescription(description: string): string {
+	const sentence = description.trim().split(/(?<=[.!?])\s+/u)[0] ?? "";
+	if (sentence.length <= MAX_AGENT_DESCRIPTION) return sentence;
+	const clipped = sentence.slice(0, MAX_AGENT_DESCRIPTION - 1);
+	const lastSpace = clipped.lastIndexOf(" ");
+	return `${(lastSpace > MAX_AGENT_DESCRIPTION / 2 ? clipped.slice(0, lastSpace) : clipped).trimEnd()}…`;
+}
+
+/**
+ * Agents whose name begins with the mention query, shortest name first.
+ *
+ * Claude's `@` menu ranks peer mentions by prefix alone rather than by fuzzy
+ * score, which keeps a partly-typed filename from surfacing a dozen agents
+ * above the file rows; a mention is a name, so a name prefix is the whole test.
+ */
 export function matchingAgents(agents: readonly AgentDefinition[], query: string): AgentDefinition[] {
 	if (looksLikePath(query)) return [];
-	const byName = fuzzyFilter([...agents], query, (agent) => agent.name);
-	if (byName.length > 0 || !query.trim()) return byName.slice(0, MAX_AGENT_SUGGESTIONS);
-	return fuzzyFilter([...agents], query, (agent) => `${agent.name} ${agent.description}`).slice(0, MAX_AGENT_SUGGESTIONS);
+	const prefix = query.trim().toLowerCase();
+	return [...agents]
+		.filter((agent) => agent.name.toLowerCase().startsWith(prefix))
+		.sort((left, right) => left.name.length - right.name.length || left.name.localeCompare(right.name))
+		.slice(0, MAX_AGENT_SUGGESTIONS);
 }
 
 /** One autocomplete row per declared agent, named the way the user will type it. */
@@ -69,7 +91,7 @@ export function agentMentionItems(agents: readonly AgentDefinition[], query: str
 	return matchingAgents(agents, query).map((agent) => ({
 		value: `@${agent.name}`,
 		label: `@${agent.name}`,
-		description: `agent · ${agent.description}`,
+		description: `agent · ${shortDescription(agent.description)}`,
 	}));
 }
 
