@@ -50,7 +50,7 @@ export interface SubagentsConfig {
 	agentLimits: Record<string, Partial<AgentLimits>>;
 	/** Worktree isolation for agents that ask for it. */
 	worktree: WorktreeConfig;
-	/** How deep Subagents may delegate. 1 means they cannot. */
+	/** How deep Subagents may delegate. 1 means they cannot; 2 allows one nested level. */
 	nesting: { maxDepth: number };
 	/**
 	 * How a Subagent runs. `pty` is the default: a real interactive child on a
@@ -85,7 +85,7 @@ export const DEFAULT_CONFIG: SubagentsConfig = {
 	agentModels: {},
 	agentLimits: {},
 	worktree: { enabled: true, cleanup: "when-clean" },
-	nesting: { maxDepth: 1 },
+	nesting: { maxDepth: 2 },
 	transport: "pty",
 	handoff: true,
 };

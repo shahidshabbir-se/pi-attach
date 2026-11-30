@@ -117,7 +117,7 @@ The body is appended to the child's system prompt with `--append-system-prompt`,
 
 ## Nesting
 
-A Subagent runs with `PI_SUBAGENT_DEPTH` set, and `task` is registered only below `nesting.maxDepth` (default `1`). At the limit the tool is **withheld**, as Claude Code does, so the agent does the work itself instead of failing a call.
+A Subagent runs with `PI_SUBAGENT_DEPTH` set, and `task` is registered only below `nesting.maxDepth` (default `2`). At the limit the tool is **withheld**, as Claude Code does, so the agent does the work itself instead of failing a call.
 
 Raise it to delegate deeper:
 
@@ -138,3 +138,15 @@ Available agents:
 ```
 
 Adding a file to `~/.pi/agent/agents` in the same format makes it appear there on the next delegation.
+
+## Mentioning an agent
+
+Type `@` in the editor to choose a declared agent. `Explore`, `general-purpose` and every user agent appear above the usual file suggestions, so `@` still attaches files; `@agent-Explore` is the explicit form when typing the mention by hand.
+
+Choosing an agent inserts `@explore ` and leaves the request to you:
+
+```text
+@explore where is the task registry defined?
+```
+
+The whole message still goes to the Parent. It calls `task` with that agent and writes the subagent's prompt from what you asked, exactly as Claude Code's `@` agent mentions do. The mention chooses the agent; it is not the delegated prompt.

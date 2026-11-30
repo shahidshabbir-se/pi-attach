@@ -144,13 +144,13 @@ test("worktrees are on by default, with a policy that keeps work", () => {
 });
 
 test("nesting defaults to one level and never goes below it", () => {
-	assert.equal(DEFAULT_CONFIG.nesting.maxDepth, 1);
+	assert.equal(DEFAULT_CONFIG.nesting.maxDepth, 2);
 	const dir = mkdtempSync(join(tmpdir(), "pi-attach-nesting-config-"));
 	try {
 		writeFileSync(join(dir, "config.json"), JSON.stringify({ nesting: { maxDepth: 3 } }));
 		assert.equal(loadConfig(dir, { HOME: dir }).nesting.maxDepth, 3);
 		writeFileSync(join(dir, "config.json"), JSON.stringify({ nesting: { maxDepth: 0 } }));
-		assert.equal(loadConfig(dir, { HOME: dir }).nesting.maxDepth, 1);
+		assert.equal(loadConfig(dir, { HOME: dir }).nesting.maxDepth, 2);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

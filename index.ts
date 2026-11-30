@@ -5,6 +5,7 @@ import { CustomEditor, UserMessageComponent, getMarkdownTheme, ToolExecutionComp
 import { Box, Container, Key, Markdown, MouseRegion, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { BUILTIN_AGENTS, discoverAgents, formatRoster, resolveLimits, type AgentDefinition } from "./src/agents.ts";
+import { AGENT_MENTION_GUIDELINE, createAgentMentionProvider, expandBareAgentMention } from "./src/agent-mentions.ts";
 import { loadConfig, resolveModel } from "./src/config.ts";
 import { inheritEnvironment, type TaskEnvironment } from "./src/environment.ts";
 import { isGitRepo, reapWorktrees, worktreeEnvironment } from "./src/worktree.ts";
@@ -12,12 +13,14 @@ import { LedgerCache, ledgerPath, writeLedger, type LedgerTask } from "./src/led
 import { isKeyRelease, ListSelection } from "./src/keys.ts";
 import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
 import { PtyAttachView, type PtySessionLike } from "./src/pty-attach.ts";
+import { AttachSwitch, focusedChildEscapeAction, isCompositeEscape, shouldCloseInlineView } from "./src/attach-switch.ts";
+import { PtyCompositeView, compositeChildRows, compositeReservedRows, type CompositeExitReason } from "./src/pty-composite.ts";
 import { TerminalHandoff } from "./src/pty-handoff.ts";
 import { createPtyRuntime, type PtyRuntime } from "./src/pty-runtime.ts";
 import { replayTasks } from "./src/replay.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
 import { createAttachedTranscript } from "./src/transcript-view.ts";
-import { agentLabel, agentListLayout, agentListLines, pickerLine, deliveryHeadline, launchLine, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
+import { agentLabel, agentListHint, agentListLayout, agentListLines, pickerLine, deliveryHeadline, launchLine, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
 import { TaskRegistry, taskTitle, type Delivery, type Task, type TaskState } from "./src/tasks.ts";
 
 const WIDGET_KEY = "subagents";
@@ -100,6 +103,16 @@ export default function (pi: ExtensionAPI) {
 	let ptyProbeDone = false;
 	/** The view currently owning the terminal, while a handoff is attached. */
 	let handoffView: PtyAttachView | undefined;
+	/** The inline child view, when the Parent keeps its own chrome around the child. */
+	let compositeView: PtyCompositeView | undefined;
+	/** The Task whose child is composited or reopened in an inline view. */
+	let compositeTaskId: string | undefined;
+	/** Close the inline view from Parent navigation (the main row, for example). */
+	let compositeClose: ((reason?: CompositeExitReason) => void) | undefined;
+	/** Generation of the Attach operation whose view is still opening. */
+	let attachGeneration = 0;
+	/** A switch requested before that Attach had installed its close callback. */
+	let pendingInlineClose: number | undefined;
 	/**
 	 * One handoff at a time. Reserving it takes a hold on the child, so a Task
 	 * that settles while the user is inside its TUI is delivered when they
@@ -169,6 +182,7 @@ export default function (pi: ExtensionAPI) {
 		publishLedger();
 		widgetRepaint?.();
 		attachRepaint?.();
+		compositeView?.requestRepaint();
 		if (activeTaskId && lastContext) {
 			const task = registry?.get(activeTaskId);
 			if (task) {
@@ -272,6 +286,8 @@ export default function (pi: ExtensionAPI) {
 	// ---------------------------------------------------------------- dialogs
 
 	let dialogQueue: Promise<unknown> = Promise.resolve();
+	/** A forwarded child dialog owns the keyboard until it is answered. */
+	let dialogDepth = 0;
 
 	const forwardDialog = (request: DialogRequest, agentName: string): Promise<DialogResponse> => {
 		const ctx = lastContext;
@@ -298,7 +314,15 @@ export default function (pi: ExtensionAPI) {
 		};
 
 		// One dialog at a time, or two children asking at once would interleave.
-		const next = dialogQueue.then(run, run);
+		const guarded = async (): Promise<DialogResponse> => {
+			dialogDepth += 1;
+			try {
+				return await run();
+			} finally {
+				dialogDepth -= 1;
+			}
+		};
+		const next = dialogQueue.then(guarded, guarded);
 		dialogQueue = next.catch(() => undefined);
 		return next;
 	};
@@ -367,6 +391,12 @@ export default function (pi: ExtensionAPI) {
 				// A repaint is cheap; rebuilding the attached transcript is not. Only
 				// invalidate it for the Task being viewed (or an adopt, which has none).
 				if (!changed || changed.id === activeTaskId) transcriptRevision++;
+				// The inline view only represents a live Task. Once it settles, the
+				// child no longer owns a Task; holding its screen open would strand
+				// the Parent's delivery and leave the view looking frozen.
+				if (shouldCloseInlineView(compositeTaskId, changed)) {
+					compositeClose?.("exit");
+				}
 				selection.index(taskIds());
 				repaint();
 				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
@@ -404,7 +434,8 @@ export default function (pi: ExtensionAPI) {
 
 	const visibleRows = () => {
 		const rows = registry?.rows() ?? [];
-		const viewed = activeTaskId ? registry?.get(activeTaskId) : undefined;
+		const viewedId = activeTaskId ?? compositeTaskId;
+		const viewed = viewedId ? registry?.get(viewedId) : undefined;
 		return viewed && !rows.some((row) => row.kind === "task" && row.task.id === viewed.id)
 			? [...rows, { kind: "task" as const, task: viewed }]
 			: rows;
@@ -436,7 +467,7 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	const clampSelection = (): number => selection.index(taskIds());
-	const selectViewed = () => selection.view(activeTaskId, taskIds());
+	const selectViewed = () => selection.view(activeTaskId ?? compositeTaskId, taskIds());
 	const moveSelection = (direction: number) => {
 		const ids = taskIds();
 		selection.select(selection.index(ids) + direction, ids);
@@ -571,7 +602,7 @@ export default function (pi: ExtensionAPI) {
 							const rows: AgentRow[] = [];
 							visibleRows().forEach((row, index) => {
 								if (row.kind === "main") {
-									rows.push({ kind: "main", selected: focused && current === 0, active: !activeTaskId, hovered: hoverRow === "main" });
+									rows.push({ kind: "main", selected: focused && current === 0, active: !activeTaskId && !compositeTaskId, hovered: hoverRow === "main" });
 									return;
 								}
 								const kids = nestedFor(row.task);
@@ -579,7 +610,7 @@ export default function (pi: ExtensionAPI) {
 									kind: "task",
 									task: row.task,
 									selected: focused && current === index,
-									active: activeTaskId === row.task.id,
+									active: activeTaskId === row.task.id || compositeTaskId === row.task.id,
 									hovered: hoverRow === row.task.id,
 									descendants: kids.length,
 								});
@@ -600,16 +631,19 @@ export default function (pi: ExtensionAPI) {
 							hitMap = [...layout.hit];
 							if (lines.length > 0) {
 								const active = (registry?.all() ?? []).filter((task) => task.state === "running" || task.state === "queued").length;
-								const hint = focused
-									? selectedTask() && ["running", "queued"].includes(selectedTask()!.state)
-										? "↑↓ move · enter view · x stop · esc back"
-										: "↑↓ move · enter view · esc back"
-									: active > 0
-										? `${active} running · ↓ to manage`
-										: undefined;
+								const viewedId = compositeTaskId ?? activeTaskId;
+								const childOpen = viewedId !== undefined;
+								const focusedTask = focused ? selectedTask() : viewedId ? registry?.get(viewedId) : undefined;
+								const hint = agentListHint({
+									focused,
+									childOpen,
+									childFocused: childOpen && !focused,
+									liveSelection: focusedTask?.state === "running" || focusedTask?.state === "queued",
+									activeCount: active,
+								});
 								if (hint) {
-									lines.push(snippet(dim(theme, `  ${hint}`), width));
-									hitMap.push(null);
+									lines.unshift(snippet(dim(theme, `  ${hint}`), width));
+									hitMap.unshift(null);
 								}
 							}
 							cachedLines = lines;
@@ -663,7 +697,7 @@ export default function (pi: ExtensionAPI) {
 
 	const focusList = (ctx: ExtensionContext) => {
 		lastContext = ctx;
-		if (!registry || (registry.active().length === 0 && !activeTaskId)) {
+		if (!registry || (registry.active().length === 0 && !activeTaskId && !compositeTaskId)) {
 			ctx.ui.notify("No subagents running. Use /agents to open a finished one.", "info");
 			return;
 		}
@@ -691,29 +725,32 @@ export default function (pi: ExtensionAPI) {
 	const childHint = (ctx: ExtensionContext, task: Task): string[] => {
 		const running = task.state === "running" || task.state === "queued";
 		const label = running ? `@${agentLabel(task.agent)}` : `${agentLabel(task.agent)} finished`;
-		const suffix = running ? "↓ manage · esc main" : "↓ manage · esc main";
+		const suffix = running ? "↓ manage · esc stop" : "↓ manage · esc main";
 		return [ctx.ui.theme.fg("dim", `${label} · ${suffix}`)];
 	};
 
 	/**
-	 * Give the terminal to the real child TUI. The parent is suspended, so this
-	 * is a takeover, not a view. For a live Task, Ctrl-] hands the terminal back
-	 * while the child keeps running.
+	 * Present one PTY session inside the Parent TUI.
 	 *
-	 * `busy` means another handoff owns the terminal; the caller must not fall
-	 * back to the transcript view, or two views would fight over one TTY.
+	 * The inline composite view is preferred: it takes the whole area the
+	 * Parent uses for its conversation and editor, keeps the Agent List below,
+	 * and forwards keys to the child. When the session's mirror cannot expose
+	 * cells, or the host layout cannot be swapped, the same session falls back
+	 * to the full-screen handoff; neither path creates a second child or takes
+	 * ownership of the Task away from the runtime.
 	 */
-	const attachLiveTerminal = async (ctx: ExtensionContext, task: Task): Promise<"attached" | "busy" | "unavailable"> => {
-		const reserved = terminalHandoff.reserve(task.id);
-		if (reserved !== "reserved") return reserved;
-		const session = ptyRuntime!.terminalFor(task.id);
-		if (!session) {
-			terminalHandoff.finish(task.id);
-			return "unavailable";
-		}
-
+	const showChildSession = async (
+		ctx: ExtensionContext,
+		session: PtySessionLike,
+		task: Task,
+	): Promise<{ reason: string; failure?: string }> => {
 		let failure: string | undefined;
 		let reason = "error";
+		let swapped = false;
+		const generation = attachGeneration;
+		compositeTaskId = task.id;
+		selection.view(task.id, taskIds());
+		repaint();
 		try {
 			reason = await ctx.ui.custom<string>((tui, _theme, _keybindings, done) => {
 				let finished = false;
@@ -722,6 +759,56 @@ export default function (pi: ExtensionAPI) {
 					finished = true;
 					done(value);
 				};
+				// The composite claims the whole chat area and hides the Parent's
+				// document chrome; the screen-swap adapter also releases fullscreen
+				// Pi's reserved transcript row when that chrome is hidden.
+				if (PtyCompositeView.supported(session) && screenSwap?.activateWith(EMPTY_COMPONENT, { hideDocumentChrome: true })) {
+					swapped = true;
+					try {
+						const view = new PtyCompositeView({
+							session,
+							tui,
+							rows: (width) =>
+								compositeChildRows(
+									Math.max(0, Math.floor(Number(tui.terminal?.rows) || 30)),
+									compositeReservedRows(tui, width),
+								),
+							onNavigate: (direction) => {
+								// Up/Down in the child view hand the arrows to the Agent List:
+								// the selection moves, Enter opens the chosen Task, and Esc
+								// returns the arrows to the child. Switching is never implicit.
+								moveSelection(direction);
+								navMode = true;
+								repaint();
+							},
+							onExit: (exit: CompositeExitReason) => finish(exit),
+							onError: (error) => {
+								failure = error instanceof Error ? error.message : String(error);
+							},
+						});
+						compositeView = view;
+						compositeClose = (exit = "key") => finish(exit);
+						if (pendingInlineClose === generation) {
+							compositeClose("switch");
+						} else {
+							// Claude keeps its agent list focused after entering a child.
+							// Esc therefore blurs the list first; only a second Esc, with the
+							// child focused, is the destructive stop.
+							navMode = true;
+							repaint();
+						}
+						return view;
+					} catch (error) {
+						// A session that advertised frames but could not build the view
+						// still has a safe path: take the terminal instead. Undo the
+						// transcript swap first, or the handoff would draw into a blank
+						// document. If that path fails, its own onError reports the real
+						// problem; do not label a successful handoff as a failed composite.
+						screenSwap?.restore();
+						swapped = false;
+						void error;
+					}
+				}
 				const view = new PtyAttachView({
 					session,
 					tui,
@@ -747,8 +834,40 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 		} finally {
+			compositeView?.dispose();
+			compositeView = undefined;
+			compositeClose = undefined;
+			if (swapped) screenSwap?.restore();
 			handoffView?.dispose();
 			handoffView = undefined;
+			compositeTaskId = undefined;
+			navMode = false;
+			repaint();
+		}
+		return { reason, failure };
+	};
+
+	/**
+	 * Show a live Task. The child keeps running and the runtime keeps ownership;
+	 * Ctrl-] returns to the Parent without stopping anything, while Esc follows
+	 * Claude's stop semantics (guarded by the child's own dialogs).
+	 *
+	 * `busy` means another view owns the terminal; the caller must not fall back
+	 * to the transcript view, or two views would fight over one TTY.
+	 */
+	const attachLiveTerminal = async (ctx: ExtensionContext, task: Task): Promise<"attached" | "busy" | "unavailable"> => {
+		const reserved = terminalHandoff.reserve(task.id);
+		if (reserved !== "reserved") return reserved;
+		const session = ptyRuntime!.terminalFor(task.id);
+		if (!session) {
+			terminalHandoff.finish(task.id);
+			return "unavailable";
+		}
+
+		let outcome: { reason: string; failure?: string } = { reason: "error" };
+		try {
+			outcome = await showChildSession(ctx, session, task);
+		} finally {
 			// Releases the hold, and the mirror too if the Task finished (or its
 			// child exited) while the view owned the screen.
 			terminalHandoff.finish(task.id);
@@ -759,9 +878,13 @@ export default function (pi: ExtensionAPI) {
 		if (lastContext !== ctx) return "attached";
 		const live = registry?.get(task.id);
 		const running = live?.state === "running" || live?.state === "queued";
-		if (failure) ctx.ui.notify(`Terminal handoff failed: ${failure}`, "error");
-		else if (reason === "exit" || !running) ctx.ui.notify(`${agentLabel(task.agent)} finished.`, "info");
-		else ctx.ui.notify(`Detached from ${agentLabel(task.agent)}; it keeps running.`, "info");
+		if (outcome.failure) ctx.ui.notify(`PTY view failed: ${outcome.failure}`, "error");
+		else if (outcome.reason === "switch") {
+			// Selecting another Task closes this view and opens the next one; that
+			// is not a detach the user needs to be told about.
+		} else if (outcome.reason === "exit" || !running) {
+			ctx.ui.notify(`${agentLabel(task.agent)} ${live?.state === "stopped" ? "stopped" : "finished"}.`, "info");
+		} else ctx.ui.notify(`Detached from ${agentLabel(task.agent)}; it keeps running.`, "info");
 		return "attached";
 	};
 
@@ -789,37 +912,12 @@ export default function (pi: ExtensionAPI) {
 			}
 			viewer = result.reopened;
 			opened = true;
-			const session = viewer.session;
-			reason = await ctx.ui.custom<string>((tui, _theme, _keybindings, done) => {
-				let finished = false;
-				const finish = (value: string) => {
-					if (finished) return;
-					finished = true;
-					done(value);
-				};
-				const view = new PtyAttachView({
-					session,
-					tui,
-					stdin: process.stdin,
-					stdout: process.stdout,
-					onDetach: (detached) => finish(detached),
-					onError: (error) => {
-						failure = error instanceof Error ? error.message : String(error);
-					},
-				});
-				handoffView = view;
-				void view.attach().catch((error: unknown) => {
-					failure = error instanceof Error ? error.message : String(error);
-					view.dispose();
-					finish("error");
-				});
-				return view;
-			});
+			const outcome = await showChildSession(ctx, viewer.session, task);
+			reason = outcome.reason;
+			failure = outcome.failure;
 		} catch (error) {
 			failure = error instanceof Error ? error.message : String(error);
 		} finally {
-			handoffView?.dispose();
-			handoffView = undefined;
 			// Wait for the viewer process to exit before the Parent can take input
 			// again. Resuming while it is still alive would open the same session
 			// file twice, and the two Pi processes would append to one transcript.
@@ -836,7 +934,7 @@ export default function (pi: ExtensionAPI) {
 		if (lastContext !== ctx) return "attached";
 		if (failure) ctx.ui.notify(`Real Pi TUI failed: ${failure}`, "error");
 		else if (reason === "exit") ctx.ui.notify(`${agentLabel(task.agent)} closed.`, "info");
-		else ctx.ui.notify(`Closed the real Pi TUI for ${agentLabel(task.agent)}.`, "info");
+		else if (reason !== "switch") ctx.ui.notify(`Closed the real Pi TUI for ${agentLabel(task.agent)}.`, "info");
 		return "attached";
 	};
 
@@ -850,24 +948,56 @@ export default function (pi: ExtensionAPI) {
 		return live ? attachLiveTerminal(ctx, task) : attachFinishedTerminal(ctx, task);
 	};
 
-	const attach = async (ctx: ExtensionContext, task: Task) => {
-		const handoff = await attachTerminal(ctx, task);
-		// A busy terminal is handled: falling through would open a second view.
-		if (handoff !== "unavailable") return;
-		if (task.transcriptMissing) { ctx.ui.notify("The transcript file is missing.", "warning"); return; }
-		if (!screenSwap?.activate()) { ctx.ui.notify("Subagent view unavailable: unsupported Pi TUI layout.", "warning"); return; }
-		if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
-		else parentDraft = ctx.ui.getEditorText();
-		activeTaskId = task.id;
-		transcriptRevision++;
-		ctx.ui.setEditorText(childDrafts.get(task.id) ?? "");
+	/** Switch between inline children without taking the terminal away from the Parent. */
+	const attachSwitch = new AttachSwitch({
+		inlineTaskId: () => compositeTaskId,
+		closeInline: () => {
+			if (compositeClose) compositeClose("switch");
+			else pendingInlineClose = attachGeneration;
+		},
+	});
+
+	const attachOne = async (ctx: ExtensionContext, task: Task) => {
+		// Enter on the row already shown by the reconstructed view is not a switch.
+		if (activeTaskId === task.id && !compositeTaskId) return;
+		const generation = ++attachGeneration;
+		// A close requested between Attach operations belongs to the previous
+		// generation; the view about to open must not inherit it.
+		if (pendingInlineClose !== undefined && pendingInlineClose !== generation) pendingInlineClose = undefined;
+		// The Agent List may have focus when the user chose another Task. The
+		// next view must receive keys as soon as it opens.
 		navMode = false;
-		ctx.ui.setWidget("subagents-view", childHint(ctx, task), { placement: "aboveEditor" });
-		tintEditor(ctx);
-		repaint();
+		try {
+			const handoff = await attachTerminal(ctx, task);
+			// A busy terminal is handled: falling through would open a second view.
+			if (handoff !== "unavailable") return;
+			if (task.transcriptMissing) { ctx.ui.notify("The transcript file is missing.", "warning"); return; }
+			if (!screenSwap?.activate()) { ctx.ui.notify("Subagent view unavailable: unsupported Pi TUI layout.", "warning"); return; }
+			if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
+			else parentDraft = ctx.ui.getEditorText();
+			activeTaskId = task.id;
+			transcriptRevision++;
+			ctx.ui.setEditorText(childDrafts.get(task.id) ?? "");
+			// The reconstructed view has no child input, so the Agent List owns
+			// the arrows when it opens, matching the inline PTY child.
+			navMode = true;
+			ctx.ui.setWidget("subagents-view", childHint(ctx, task), { placement: "aboveEditor" });
+			tintEditor(ctx);
+			repaint();
+		} finally {
+			if (attachGeneration === generation) pendingInlineClose = undefined;
+		}
 	};
 
+	const attach = (ctx: ExtensionContext, task: Task): Promise<void> =>
+		attachSwitch.request(task.id, () => attachOne(ctx, task));
+
 	const returnToMain = (ctx: ExtensionContext) => {
+		// The Agent List's main row stays visible beside an inline child; clicking
+		// it is the mouse equivalent of Ctrl-].
+		if (compositeClose) compositeClose();
+		else pendingInlineClose = attachGeneration;
+		compositeClose = undefined;
 		if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
 		screenSwap?.restore();
 		activeTaskId = undefined;
@@ -884,6 +1014,12 @@ export default function (pi: ExtensionAPI) {
 		(registry?.all() ?? [])
 			.filter((task) => task.state !== "running" && task.state !== "queued")
 			.sort((a, b) => (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt));
+
+	pi.on("input", (event) => {
+		if (event.source === "extension") return { action: "continue" };
+		const text = expandBareAgentMention(event.text, discoverAgents());
+		return text ? { action: "transform", text, images: event.images } : { action: "continue" };
+	});
 
 	pi.registerCommand("agents", {
 		description: "Open a finished or running Subagent",
@@ -940,6 +1076,7 @@ export default function (pi: ExtensionAPI) {
 			"Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as \"Inspect ADR files\"; it labels the Task in the interface.",
 			"task's optional model argument takes a declared role such as \"fast\" or \"deep\"; omit it unless the Task genuinely needs a different model from the agent's configured one.",
 			"Pass isolate: true only when a Task writes files that must not land in the Parent's working tree; the Delivery then names the branch and how to merge it.",
+			AGENT_MENTION_GUIDELINE,
 		],
 		parameters: Type.Object({
 			agent: Type.String({ description: "Name of the agent definition to run" }),
@@ -1023,7 +1160,17 @@ export default function (pi: ExtensionAPI) {
 			if (options.expanded) {
 				box.addChild(new Text(theme.fg("dim", `Prompt: ${details.prompt}\nHandle: ${details.handle}`), 0, 0));
 			}
-			return box;
+			// Only a live Task has a view to attach to. Other clicks stay with Pi's
+			// result region, which toggles expansion; this also keeps a stale card
+			// from opening a Task that has already settled.
+			return new MouseRegion(box, (event) => {
+				if (event.type !== "click" || event.button !== "left") return undefined;
+				const ctx = lastContext;
+				const task = registry?.get(details.handle);
+				if (!ctx || !task || (task.state !== "running" && task.state !== "queued")) return undefined;
+				void attach(ctx, task);
+				return { handled: true };
+			});
 		},
 	});
 
@@ -1083,6 +1230,14 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const dispose = () => {
+		// Resolve the custom view before disposing its component, so a session
+		// shutdown does not leave the Attach promise waiting forever.
+		compositeClose?.();
+		compositeClose = undefined;
+		pendingInlineClose = undefined;
+		compositeView?.dispose();
+		compositeView = undefined;
+		compositeTaskId = undefined;
 		handoffView?.dispose();
 		handoffView = undefined;
 		terminalHandoff.clear();
@@ -1119,22 +1274,56 @@ export default function (pi: ExtensionAPI) {
 		ensureRegistry(ctx);
 		restore(ctx);
 
+		// Stacked on Pi's own @ provider, so @ still attaches files; an agent row
+		// is offered only when the token matches a declared agent.
+		if (typeof ctx.ui.addAutocompleteProvider === "function") {
+			ctx.ui.addAutocompleteProvider((current) => createAgentMentionProvider(current, discoverAgents));
+		}
+
 		// A Parent that was killed cannot clean up after itself.
 		const reaped = reapWorktrees(ctx.cwd, { root: config.worktree.dir });
 		if (reaped.length > 0) ctx.ui.notify(`Reaped ${reaped.length} stale subagent worktree${reaped.length === 1 ? "" : "s"}.`, "info");
 
 		unsubscribeInput = ctx.ui.onTerminalInput((data) => {
-			// The picker owns all input, even before the widget's focus guard exists.
-			if (pickerOpen) return undefined;
+			// The picker and a forwarded child guardrail own all input. In
+			// particular, Esc must cancel the dialog, not stop the child behind it.
+			if (pickerOpen || dialogDepth > 0) return undefined;
+			// An inline child view normally has focus: every key except Esc and its
+			// own detach key belongs to the child. Esc blurs the Agent List first; a
+			// second Esc stops a live child. Only the detach key's child-side
+			// handling is left in pty-composite.
+			if (compositeView && !navMode) {
+				if (isCompositeEscape(data, navMode)) {
+					const task = compositeTaskId ? registry?.get(compositeTaskId) : undefined;
+					const action = focusedChildEscapeAction(task?.state, compositeView.hasDismissibleOverlay());
+					if (action === "forward") return undefined;
+					if (action === "stop" && task) {
+						registry?.stop(task.id);
+						repaint();
+						return { consume: true };
+					}
+					// A finished child's viewer has nothing to stop; Esc closes it.
+					if (compositeClose) compositeClose("key");
+					else pendingInlineClose = attachGeneration;
+					return { consume: true };
+				}
+				return undefined;
+			}
 			// Kitty-protocol terminals deliver a release event for every press
 			// (`\x1b[...:3B`). Acting on it moves the selection twice per key.
 			if (isKeyRelease(data)) return navMode ? { consume: true } : undefined;
-			if (!registry || (registry.active().length === 0 && !activeTaskId)) return undefined;
+			if (!registry || (registry.active().length === 0 && !activeTaskId && !compositeTaskId)) return undefined;
 			// Never consume keys intended for guardrail dialogs or other focused UI.
-			if (screenSwap && !screenSwap.editorFocused()) return undefined;
+			// An inline or reconstructed child view can own the chat slot while the
+			// list has focus; keep list navigation working even when Pi's editor is
+			// not the focused component.
+			if (screenSwap && !screenSwap.editorFocused() && !(navMode && (compositeTaskId || activeTaskId))) return undefined;
 
-			// Esc leaves the Subagent view without touching the running Task.
+			// Esc on a focused live child stops it, matching Claude. In the list,
+			// Esc only blurs, so this destructive path always follows a second Esc.
 			if (!navMode && activeTaskId && matchesKey(data, Key.escape)) {
+				const task = registry.get(activeTaskId);
+				if (task && (task.state === "running" || task.state === "queued")) registry.stop(task.id);
 				returnToMain(ctx);
 				return { consume: true };
 			}

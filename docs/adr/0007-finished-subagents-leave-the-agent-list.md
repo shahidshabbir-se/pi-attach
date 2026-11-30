@@ -10,4 +10,4 @@ Nothing is lost by dropping the row:
 - **`/agents`** opens a picker of running and finished Tasks; Enter Attaches to the chosen transcript, read-only.
 - The registry still remembers finished Tasks, keeping the newest twenty so the picker stays bounded.
 
-While a finished Task is being viewed, its row is kept so the list cannot strand you, and `Esc` returns to the Parent without touching anything.
+While a finished Task is being viewed, its row is kept so the list cannot strand you. `Esc` first blurs the Agent List; with the finished viewer focused, the next `Esc` returns to the Parent. Selecting `main` and pressing `Enter` does the same.

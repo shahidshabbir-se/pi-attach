@@ -1,6 +1,6 @@
 # pi-attach
 
-**Subagents for Pi you can attach to, with git worktree isolation.** Delegate work, then step into the running agent's own Pi conversation — live transcript, native tool cards, steering, resume — without leaving the terminal. Writing agents can work on their own branches, keeping changes separate until you're ready to merge.
+**Real Pi subagents, right inside your terminal.** Delegate work, switch into an agent's own Pi session, and follow its progress without losing the Agent List. Isolate writing tasks on their own git branches when you need to.
 
 ![pi-attach demo: delegate a task, attach to it, steer it, and read the delivery](https://raw.githubusercontent.com/shahidshabbir-se/pi-attach/main/assets/demo.gif)
 
@@ -8,35 +8,43 @@
 pi install npm:pi-attach
 ```
 
-Then just ask for help:
+Then ask Pi to delegate or type `@` and choose an agent:
 
-> use a background task: Explore reads every file in src and says what each does
+> @explore map the files in src and explain how they fit together
 
 ## Why another subagents package
 
-Most manage agents as rows in a dashboard. pi-attach treats a Subagent as a **whole Pi session you can walk into**. By default the child is its own interactive `pi` TUI on a pseudo-terminal: Attach hands it the terminal, so you are literally in the child's session. When PTY support is unavailable, Pi reconstructs the same conversation from the child's event stream using its own components. Either way, type while it runs and your message steers it; type after it finishes and it resumes the same session, with everything it already learned.
+pi-attach treats a Subagent as a **Pi session you can walk into**. Each interactive child runs its own Pi TUI. Attach to see its live screen in the main area while the Agent List stays below; switch agents without stopping their work.
+
+- **Delegate in parallel.** Watch live status, elapsed time and tokens; nested work appears in the tree.
+- **Navigate and steer.** Use `↑`/`↓` and `Enter` to select a session, then type into the child. Select `main` and press `Enter` to return.
+- **Find finished work.** `/agents` reopens live and completed tasks; deliveries show the result and any worktree branch.
+- **Choose an agent.** Type `@` for bundled and user-defined agents. The parent writes the delegated prompt from your request.
+- **Control the environment.** Opt into worktrees, select model roles and set per-agent limits, skills and MCP connections.
+
+The Agent List has focus when a child opens. `Esc` first leaves the list; with a running child focused, `Esc` stops it. `Ctrl-]` returns to main without stopping it. If the inline mirror is unavailable, pi-attach uses a full-screen handoff; if PTY support is unavailable, it falls back to the RPC transcript view.
 
 Writing agents can also work in **isolated git worktrees**, each on its own branch. The delivery reports the changes and a merge command, so you can review and integrate the work when you're ready. Worktrees isolate the working directory, not absolute-path writes; they are not a sandbox.
 
-No tmux. No panes. No overlay. It is drawn by Pi and works in any terminal.
+No tmux or extra panes. PTY support and mouse behavior depend on your terminal and platform; the RPC fallback keeps keyboard navigation available.
 
-| | pi-attach |
-|---|---|
-| Transport | one real interactive `pi` per Task on a PTY; RPC fallback when PTY is unavailable |
-| Navigation | the child's TUI **replaces** the parent's view in place |
-| Steering | type in the child's view; `steer` or `queue` |
-| Resume | `--session <file>` on the finished child |
-| Sessions | children write to `<parent session>/subagents`, so `/resume` stays clean |
-| Rendering | the child's own Pi TUI, or Pi's components reconstructed from RPC events |
-| Worktrees | Isolated checkout and branch per writing Task; delivery includes changes and a merge command |
-| Limits | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent |
+|            | pi-attach                                                                                                                                      |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Transport  | one real interactive `pi` per Task on a PTY; RPC fallback when PTY is unavailable                                                              |
+| Navigation | the child's real TUI fills the main area; the Agent List keeps focus, `↑`/`↓` select, `Enter` switches, `Esc` blurs then stops a focused child |
+| Steering   | type in the child's view; `steer` or `queue`                                                                                                   |
+| Resume     | `--session <file>` on the finished child                                                                                                       |
+| Sessions   | children write to `<parent session>/subagents`, so `/resume` stays clean                                                                       |
+| Rendering  | the child's own Pi screen inline (full-screen fallback), or Pi's components reconstructed from RPC events                                      |
+| Worktrees  | Isolated checkout and branch per writing Task; delivery includes changes and a merge command                                                   |
+| Limits     | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent                                                           |
 
 ## Tools
 
 The parent model gets one tool:
 
 ```ts
-task({ agent: "Explore", name?: "List ADR files", prompt: "…", model?: "fast", isolate?: true })
+task({ agent: "explore", name?: "List ADR files", prompt: "…", model?: "fast", isolate?: true })
 ```
 
 `name` labels the Task in the Agent List and its delivery. `model` asks for a declared role such as `fast`; leave it out unless the Task needs something different. `isolate: true` runs the Task in its own git worktree.
@@ -47,10 +55,12 @@ Concurrency is capped (default 4) and the rest queue. `x` in the Agent List stop
 
 Two definitions ship inside the package:
 
-- **`Explore`** — read-only search and reading (`read`, `grep`, `find`, `ls`, `bash`)
+- **`explore`** — read-only search and reading (`read`, `grep`, `find`, `ls`, `bash`)
 - **`general-purpose`** — full tool access for multi-step work
 
 Drop `~/.pi/agent/agents/<name>.md` to override one by name, or to add your own. The current roster, with each agent's role and model, is part of the `task` tool description, so the parent knows what it can delegate to.
+
+Type `@` in the editor to pick one of these agents. Choosing `@explore` sends your whole message to the parent, which delegates to that agent and writes the subagent's prompt itself. File mentions still work the same way.
 
 Children inherit your installed extensions by default, so guardrail extensions still ask you before doing something risky — the dialog names the agent that triggered it. An agent can opt out with `extensions: none`.
 
@@ -90,7 +100,7 @@ context: none
 
 ## Nesting
 
-`nesting.maxDepth` (default `1`) withholds `task` from a Subagent at the limit, as Claude Code does. Raise it and a child's Tasks appear as nested rows under it:
+`nesting.maxDepth` (default `2`) allows one level of nested Subagents and withholds `task` at the limit. A child's Tasks appear as nested rows under it:
 
 ```
 ❯ general-purpose  Nested check (+1)        running · 21s
@@ -115,7 +125,7 @@ Model choice is layered, Claude-style:
 ```json
 {
   "models": { "fast": "provider/cheap-model", "deep": "provider/strong-model" },
-  "agentModels": { "Explore": "fast", "general-purpose": "deep" },
+  "agentModels": { "explore": "fast", "general-purpose": "deep" },
   "budget": { "maxTokensPerTask": 200000 }
 }
 ```
@@ -130,55 +140,91 @@ Optional. pi-attach reads the first of:
 2. `~/.pi/agent/pi-attach.json`
 3. `config.json` inside the package (development)
 
-| Key | Default | Meaning |
-|---|---|---|
-| `key` | `ctrl+shift+a` | Shortcut that focuses the Agent List |
-| `concurrency` | `4` | Running Tasks at once; the rest queue |
-| `maxRows` | `8` | Agent List rows before `+N more` |
-| `messageMode` | `steer` | `queue` delivers a message after the current work |
-| `animation` | `{ frames: ["●"], intervalMs: 1000 }` | One frame means a static glyph |
-| `glyphs` | `◌ ✓ ✗ ■` | Per-state glyphs, for icon fonts |
-| `models` | `{}` | Named model roles |
-| `agentModels` | `{}` | Role or model per agent; `"*"` is the default |
-| `forceModel` | unset | Role or id forced onto every Subagent |
-| `budget.maxTokensPerTask` | unset | Stop a Task that spends more than this |
-| `agentLimits` | `{}` | Per-agent limits that beat the agent file; `"*"` is the default |
-| `worktree.enabled` | `true` | Kill switch for worktree isolation |
-| `worktree.cleanup` | `when-clean` | `when-clean`, `always` (commit leftovers, reclaim) or `never` |
-| `worktree.dir` | `~/.pi/agent/worktrees` | Where checkouts are created |
-| `nesting.maxDepth` | `1` | How deep Subagents may delegate; `1` withholds `task` from Subagents |
-| `transport` | `pty` | `pty` runs a real interactive child; `rpc` reconstructs its events in Pi |
-| `handoff` | `true` | With `transport: "pty"`, `Enter` hands the terminal to the child |
+For example, create `~/.pi/agent/pi-attach.json`:
+
+```json
+{
+  "transport": "pty",
+  "concurrency": 4,
+  "maxRows": 8,
+  "messageMode": "steer",
+  "models": {
+    "fast": "provider/fast-model",
+    "balance": "provider/balanced-model"
+  },
+  "agentModels": {
+    "explore": "fast",
+    "general-purpose": "balance"
+  },
+  "agentLimits": {
+    "explore": { "effort": "low", "maxTurns": 20 },
+    "general-purpose": { "effort": "medium", "maxTurns": 40 }
+  },
+  "budget": { "maxTokensPerTask": 200000 },
+  "worktree": { "enabled": true, "cleanup": "when-clean" },
+  "nesting": { "maxDepth": 2 }
+}
+```
+
+Replace the example model IDs with models available in Pi. All keys are optional; omitted settings use the defaults below. Effort is configured per agent, not per model role.
+
+| Key                       | Default                               | Meaning                                                                                    |
+| ------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `key`                     | `ctrl+shift+a`                        | Shortcut that focuses the Agent List                                                       |
+| `concurrency`             | `4`                                   | Running Tasks at once; the rest queue                                                      |
+| `maxRows`                 | `8`                                   | Agent List rows before `+N more`                                                           |
+| `messageMode`             | `steer`                               | `queue` delivers a message after the current work                                          |
+| `animation`               | `{ frames: ["●"], intervalMs: 1000 }` | One frame means a static glyph                                                             |
+| `glyphs`                  | `◌ ✓ ✗ ■`                             | Per-state glyphs, for icon fonts                                                           |
+| `models`                  | `{}`                                  | Named model roles                                                                          |
+| `agentModels`             | `{}`                                  | Role or model per agent; `"*"` is the default                                              |
+| `forceModel`              | unset                                 | Role or id forced onto every Subagent                                                      |
+| `budget.maxTokensPerTask` | unset                                 | Stop a Task that spends more than this                                                     |
+| `agentLimits`             | `{}`                                  | Per-agent limits that beat the agent file; `"*"` is the default                            |
+| `worktree.enabled`        | `true`                                | Kill switch for worktree isolation                                                         |
+| `worktree.cleanup`        | `when-clean`                          | `when-clean`, `always` (commit leftovers, reclaim) or `never`                              |
+| `worktree.dir`            | `~/.pi/agent/worktrees`               | Where checkouts are created                                                                |
+| `nesting.maxDepth`        | `2`                                   | How deep Subagents may delegate; `1` withholds `task` from Subagents                       |
+| `transport`               | `pty`                                 | `pty` runs a real interactive child; `rpc` reconstructs its events in Pi                   |
+| `handoff`                 | `true`                                | With `transport: "pty"`, `Enter` attaches to the child (inline, or a full-screen fallback) |
 
 `transport: "pty"` is the default. It needs the optional `node-pty`,
 `@xterm/headless` and `@xterm/addon-serialize` packages. It starts each
-Subagent as a real `pi` TUI on a pseudo-terminal; `Enter` suspends Pi and gives
-the child the terminal, and `Ctrl-]` gives it back while the child keeps
-running. If those packages are missing, or Pi is not in its interactive TUI,
-Tasks run over RPC instead, with the child's events reconstructed as a Pi
-transcript. `transport: "rpc"` forces that fallback and needs no native module.
-Fullscreen TUI mode is the tested path; the mirrored screen does not cover
-images, IME cursor placement or scrollback.
+Subagent as a real `pi` TUI on a pseudo-terminal; `Enter` opens that child's
+screen in the same full conversation area the main agent uses, with the Agent
+List still below it. The list keeps focus, `↑`/`↓` move its selection, and
+`Ctrl-]` returns while the child keeps running. `Esc` blurs the list first; a
+second `Esc` on the focused live child stops it, unless the child is showing a
+dialog or `esc to interrupt`. If the mirror cannot expose a screen, the same child is shown
+through a full-screen handoff. If the packages are missing, or Pi is not in its
+interactive TUI, Tasks run over RPC instead, with the child's events
+reconstructed as a Pi transcript. `transport: "rpc"` forces that fallback and
+needs no native module. The inline renderer covers text, colours and cursor
+position; it does not reproduce images, OSC 8 links, OSC 52 clipboard writes,
+terminal title/bell side effects, IME cursor placement or a child's
+alternate-screen scrollback.
 
 A finished PTY Task's `Enter` instead reopens its saved session as a fresh
-`pi --session <file>` TUI. That viewer is a view, not a second Task: it is
-closed before Pi resumes, and the original Task can then be resumed normally.
-If the original child is still shutting down, the view waits for it rather than
-opening a second writer on the same session file.
+`pi --session <file>` TUI, normally inline. That viewer is a view, not a second
+Task: it is closed before Pi resumes, and the original Task can then be resumed
+normally. If the original child is still shutting down, the view waits for it
+rather than opening a second writer on the same session file.
 
 ## Keys
 
-| Key | Where | Effect |
-|---|---|---|
-| `↓` on an empty editor | Agent List | Focus the list |
-| `↑` `↓` | Agent List | Move the selection |
-| `Enter` | Agent List | View the selected Task, or `main` |
-| `x` | Agent List | Stop the selected Task |
-| `Esc` | Agent List | Leave the list |
-| `Enter` | Subagent view | Steer, queue, or resume with the text |
-| `Ctrl-]` | PTY handoff | Give the terminal back to Pi; a live child keeps running, a finished viewer closes |
-| `Esc` | Subagent view | Back to the parent, nothing stopped |
-| `ctrl+o` | everywhere | Expand tool output, prompts and results |
+| Key                    | Where             | Effect                                                                                             |
+| ---------------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
+| `↓` on an empty editor | Agent List        | Focus the list                                                                                     |
+| `↑` `↓`                | Agent List        | Move the selection                                                                                 |
+| `Enter`                | Agent List        | View the selected Task, or `main` to return                                                        |
+| `x`                    | Agent List        | Stop the selected Task                                                                             |
+| `Esc`                  | Agent List        | Leave the list; a live child keeps running                                                         |
+| `Enter`                | Subagent view     | Steer, queue, or resume with the text                                                              |
+| `↑` `↓`                | Inline child view | Move the Agent List selection; `Enter` switches, `Esc` blurs the list                              |
+| `Esc`                  | Inline child view | Stop the focused live child; a finished viewer closes. Dialogs and `esc to interrupt` keep the key |
+| `Ctrl-]`               | PTY view          | Return to Pi; a live child keeps running, a finished viewer closes                                 |
+| `Esc`                  | Subagent view     | Stop a focused live child; return to the parent otherwise                                          |
+| `ctrl+o`               | everywhere        | Expand tool output, prompts and results                                                            |
 
 ## Documentation
 
@@ -192,14 +238,15 @@ opening a second writer on the same session file.
 ```bash
 npm install
 npm test                              # unit and boundary tests
-npm run test:tui                      # drives real Pi in a PTY: /agents, attach, Ctrl+O, Esc
+npm run test:tui                      # drives real Pi in a PTY: list focus, Esc blur/stop, main+Enter
 PI_SUBAGENTS_LIVE=1 node --test test/live-rpc.test.ts   # one real child, costs a model call
 ```
 
 ## Known limits
 
 - The view swap depends on Pi's internal layout. It validates before touching anything, restores exactly what it replaced, and refuses with a warning otherwise — that code lives in one module and is covered by the real-TUI probe.
-- PTY handoff only exists in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
+- PTY views only exist in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
+- The inline child screen is an emulated viewport. Images, OSC 8 links, OSC 52 clipboard writes, terminal title/bell side effects, IME cursor placement and a child's alternate-screen scrollback are not reproduced; when the mirror cannot expose cells, Attach falls back to a full-screen handoff rather than failing.
 - The footer always describes the parent session; a child's usage is printed inside its own transcript.
 - Mouse support (click, hover, wheel) is implemented and hit-tested, but has not been observed end to end in this environment.
 

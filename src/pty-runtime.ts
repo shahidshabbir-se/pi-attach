@@ -169,7 +169,8 @@ export function createPtyRuntime(options: PtyRuntimeOptions = {}): PtyRuntimeRes
 	const cols = clampDimension(options.cols ?? process.stdout.columns ?? 120);
 	const rows = clampDimension(options.rows ?? process.stdout.rows ?? 40);
 	const createScreen =
-		options.createScreen ?? ((size: { cols: number; rows: number }) => createXtermScreen({ ...size, scrollback: 0 }));
+		options.createScreen ??
+		((size: { cols: number; rows: number }) => createXtermScreen({ ...size, scrollback: 2_000 }));
 
 	const entries = new Map<string, SessionEntry>();
 	const holds = new Map<string, number>();

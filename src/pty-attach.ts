@@ -18,7 +18,13 @@
 import { createRequire } from "node:module";
 import { writeSync } from "node:fs";
 
-import { PtyMirror, type MirrorScreen, type TerminalSize } from "./pty-mirror.ts";
+import {
+	PtyMirror,
+	type MirrorScreen,
+	type PtyMirrorState,
+	type ScreenFrame,
+	type TerminalSize,
+} from "./pty-mirror.ts";
 
 export type { TerminalSize } from "./pty-mirror.ts";
 export { PtyMirror, createXtermMirror, createXtermScreen } from "./pty-mirror.ts";
@@ -511,12 +517,35 @@ export class PtySession {
 		return this.mirror.serialize();
 	}
 
+	/** Whether this session can be drawn inline instead of taking the terminal. */
+	canComposite(): boolean {
+		return this.mirror.supportsFrame();
+	}
+
+	/** Render the active viewport for the inline composite view. */
+	screenFrame(cursorMarker?: string): ScreenFrame | undefined {
+		return this.mirror.frame(cursorMarker);
+	}
+
+	/** Scroll the local mirror viewport; wheel events use this when no child mouse mode is active. */
+	scrollLines(amount: number): void {
+		this.mirror.scrollLines(amount);
+	}
+
+	scrollToBottom(): void {
+		this.mirror.scrollToBottom();
+	}
+
+	mirrorState(): PtyMirrorState {
+		return this.mirror.state();
+	}
+
 	replaySequence(): string {
 		return this.mirror.replaySequence();
 	}
 
-	takePendingQueries(): string {
-		return this.mirror.takePendingQueries();
+	takePendingQueries(accept?: (query: string) => boolean): string {
+		return this.mirror.takePendingQueries(accept);
 	}
 
 	whenMirrorIdle(timeoutMs = 500): Promise<void> {
@@ -616,8 +645,19 @@ export interface PtySessionLike {
 	onExit(listener: (event: PtyExit) => void): () => void;
 	serializedScreen(): string;
 	replaySequence(): string;
-	takePendingQueries(): string;
+	takePendingQueries(accept?: (query: string) => boolean): string;
 	whenMirrorIdle(timeoutMs?: number): Promise<void>;
+	/**
+	 * The optional compositing surface. `screenFrame` is what makes an inline
+	 * child view possible; a session that only serializes can still be handed
+	 * the whole terminal by `PtyAttachView`.
+	 */
+	screenFrame?(cursorMarker?: string): ScreenFrame | undefined;
+	/** False when the mirror has no cell renderer, even if `screenFrame` exists. */
+	canComposite?(): boolean;
+	scrollLines?(amount: number): void;
+	scrollToBottom?(): void;
+	mirrorState?(): PtyMirrorState;
 }
 
 export interface PtyAttachViewOptions {

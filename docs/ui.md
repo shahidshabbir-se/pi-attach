@@ -7,27 +7,27 @@ Everything here is drawn by Pi. Nothing opens a pane, tab, or terminal popup.
 Shown while at least one Task is **live** (running or queued), plus the Task currently being viewed. Otherwise the region is absent.
 
 ```
-  main
+  ↑↓ select · enter switch · x stop · esc focus child
+◯ main
 ❯ ● Explore  List ADR files in docs                    running · 2m07s · 22.3k tok
   ● General  Summarize the docs folder                 running · 12s · 8.9k tok
-  2 running · ↓ to manage
 ```
 
 A finished Task keeps its row only while you are viewing it; otherwise it leaves the list on settle.
 
-- **Marker** — `❯` while the list has focus. There is no gutter bar; the viewed Task is simply accented.
-- **Status glyph** — `●` running, `◌` queued, `✓` done, `✗` failed, `■` stopped. The Parent row has no glyph, so a dot always means Task status.
+- **Marker** — `❯` while the list has focus. Keyboard selection is the marker alone: there is no full-row background. Mouse hover keeps Pi's native selected-row background, so pointer feedback stays distinct from selection.
+- **Status glyph** — `●` running, `◌` queued, `✓` done, `✗` failed, `■` stopped. The Parent row shows `● main` while main is the active view and `◯ main` while a child is open.
 - **Label** — agent name, then the Task's **Name**: the short Title Case phrase the Parent supplies when it delegates, falling back to the delegated prompt. Names lose trailing punctuation and are shortened with a single `…` at 48 columns. The live Activity belongs to the Subagent view, so rows do not flap while tools run.
 - **Metadata**, right-aligned: state, elapsed time and total tokens (`done · 28s · 8.9k tok`). Token counts only ever grow: cumulative session stats and per-response stream updates are merged by maximum, so a figure never flickers downwards. Cost appears only on the focused or viewed row. Below 56 columns tokens disappear, below 48 elapsed time, and a row never wraps.
 - **Overflow** — more than `maxRows` Tasks collapse into `+N more` rows, keeping the selection visible.
 - **Finished Tasks leave the list** when they settle. Their Delivery stays in the transcript, and `/agents` opens their transcript again.
-- **Hint** — while the list has focus, the key line; otherwise `N running · ↓ to manage`.
+- **Hint** — above the list, Claude-style. While the list has focus it names the keys for the current context; while a child has focus it warns that `Esc` stops the child. Without focus it says `N running · ↓ to manage`.
 
 ## Subagent view (Attach)
 
-Selecting a Task replaces the visible conversation, keeping the editor, both widget rows, and the footer.
+Selecting a Task opens it in place. The reconstructed view replaces the visible conversation and keeps the editor, both widget rows and the footer; the inline PTY view replaces the editor and keeps the Parent transcript, Agent List and footer.
 
-With the default PTY transport, selecting a live Task hands the terminal to the child's own Pi TUI; `Ctrl-]` returns to the Parent while the child keeps running. If PTY is unavailable, `handoff` is false, or the terminal cannot be handed over, Attach shows the reconstructed transcript described below instead.
+With the default PTY transport, selecting a live Task gives the child the whole area the Parent uses for its own conversation and editor, so the child looks and behaves like the main agent: its own transcript, input, status and footer, with the Parent Agent List still below it. There is no second header or footer around the child. The list keeps focus when the child opens, as Claude's does: `↑`/`↓` move the selection, `Enter` switches to the selected Task (or selects `main` to return), and `Esc` only blurs the list. Once the child owns focus, `Esc` stops a live child; a child that is showing a dialog or a running turn's `esc to interrupt` hint gets the key instead, and a finished viewer closes. `Ctrl-]` always returns to the Parent while the child keeps running, and a Task that settles closes its inline view so the Delivery is not held behind a finished child. Keys, paste, wheel and clicks go to the child. If the mirror cannot expose screen cells, the same child is shown through the full-screen handoff instead. If PTY is unavailable, `handoff` is false, or the terminal cannot be composited or handed over, Attach shows the reconstructed transcript described below.
 
 ```
 ◇ Explore · List ADR files in docs                          (Parent transcript)
@@ -42,7 +42,7 @@ From main
 The source is split into a registry and an adapter.
 $ ls src                      (native tool card, ctrl+o to expand)
 ● read tasks.ts
-@Explore · ↓ manage · esc main                              (above the editor)
+@Explore · ↓ manage · esc stop                           (above the editor)
 ```
 
 - The delegated prompt is Pi's own user-message component, labelled **From main**, so the block matches the Parent exactly, including its horizontal inset from Pi's `outputPad` setting. Steering messages use the same component under **From you**.
@@ -51,13 +51,15 @@ $ ls src                      (native tool card, ctrl+o to expand)
 - A running Task ends with a live `<glyph> <activity>` line (`● read tasks.ts` by default); queued Tasks say so; a missing transcript is stated instead of showing an empty view.
 - Finished Tasks print their own usage, because the footer belongs to the Parent session.
 - A Worktree Task prints its branch under the header, so the view says which checkout it is.
-- Selecting **main**, or pressing Esc in the view, returns to the Parent without stopping anything. Esc in the Agent List only leaves the list.
-- The hint above the editor is the only navigation chrome in this view.
-- A finished Task in PTY mode opens its saved session in a fresh `pi --session <file>` TUI. That viewer is closed before the Parent resumes, and the Task can then be resumed normally.
+- Selecting **main**, or pressing Esc in the reconstructed view after the list is blurred, returns to the Parent. Esc on a focused live child stops it, matching Claude.
+- The inline child view has no extra header or footer: the child's own Pi TUI, including its editor and footer, fills the Parent's conversation area. The Agent List stays below it and the Parent footer stays at the bottom.
+- In the inline view, the Agent List keeps focus when the child opens, like Claude's agent list; `↑`/`↓` move the selection, `Enter` opens the selected Task (or `main` closes the child view), and `Esc` blurs the list. `Esc` while a live child has focus stops that child; a child dialog or `esc to interrupt` keeps the key. Switching is never implicit. Every other key belongs to the child. `Ctrl-]` returns to the Parent without stopping a live child. `F4` scrolls the child's local viewport to the bottom. The wheel scrolls the local viewport, or is forwarded to a fullscreen child that enabled SGR mouse reporting.
+- When a live Task settles while its inline view is open, the view closes and the Parent receives the Delivery immediately; the finished child is not left holding the screen.
+- A finished Task in PTY mode opens its saved session in a fresh `pi --session <file>` TUI, inline like a live Task. That viewer is closed before the Parent resumes, and the Task can then be resumed normally.
 
 ## Parent transcript
 
-- **Launch card** — one line in a padded tool box, agent as the subject: `◇ Explore · List ADR files in docs · ↓ to manage` while live. The hint disappears when the Task finishes. The box background follows the Task: `toolPendingBg` while live, `toolSuccessBg` when done, `toolErrorBg` on failure. Expanding with `ctrl+o` adds `Prompt:` and `Handle:`.
+- **Launch card** — one line in a padded tool box, agent as the subject: `◇ Explore · List ADR files in docs · ↓ to manage` while live. The hint disappears when the Task finishes. The box background follows the Task: `toolPendingBg` while live, `toolSuccessBg` when done, `toolErrorBg` on failure. Expanding with `ctrl+o` adds `Prompt:` and `Handle:`. In fullscreen mode, clicking a live card Attaches to that Task; a finished card leaves the click to Pi's normal expand/collapse behavior.
 - **Delivery** — one padded line: `✓ General · Summarize the docs folder — completed · ctrl+o · /agents to view`. The `/agents` hint remains visible when expanded, alongside duration, tokens, cost and the answer Markdown. A long report never floods the Parent.
 
 ## Running indicator
@@ -78,7 +80,7 @@ Frames are drawn in the state colour; `intervalMs` is ignored when there is one 
 
 ## Mouse
 
-Fullscreen mode routes mouse events to the list: **click** a row to Attach (or `main` to return), **hover** to accent the row under the pointer, and the **wheel** to move the selection and take focus. Tool cards inside the Subagent view keep their own click-to-expand. Regular mode leaves the mouse to the terminal, so every action above also has a key.
+Fullscreen mode routes mouse events to the list: **click** a row to Attach (or `main` to return), **hover** to paint Pi's selected-row background under the pointer, and the **wheel** to move the selection and take focus. In the Parent transcript, **click** a live launch card to Attach to that Task; a finished card's click still toggles expansion. Inside an inline child screen, **press**, **move**, **drag** and **release** are re-encoded as SGR mouse events; the **wheel** is forwarded when the child enabled SGR mouse reporting, and scrolls the local viewport otherwise. Tool cards inside the reconstructed Subagent view keep their own click-to-expand. Regular mode leaves the mouse to the terminal, so every action above also has a key.
 
 Hit-testing is unit-tested against the rendered layout. Delivery of mouse events to an extension widget has **not** been observed in this environment (the harness never forwarded any), so treat mouse support as implemented-but-unverified until it is seen working in a real terminal.
 
@@ -102,11 +104,11 @@ Hit-testing is unit-tested against the rendered layout. Delivery of mouse events
 | `worktree.enabled` | `true` | Kill switch for worktree isolation; `false` runs every Task in the Parent's directory |
 | `worktree.cleanup` | `when-clean` | `when-clean` keeps a worktree that has changes, `always` commits leftovers and reclaims it, `never` keeps everything |
 | `worktree.dir` | `~/.pi/agent/worktrees` | Where checkouts are created; `~` is expanded, and any path works |
-| `nesting.maxDepth` | `1` | How deep Subagents may delegate; `1` means they cannot |
+| `nesting.maxDepth` | `2` | How deep Subagents may delegate; `1` means they cannot |
 | `transport` | `pty` | `pty` runs a real interactive child; `rpc` reconstructs its events in Pi |
-| `handoff` | `true` | With `transport: "pty"`, `Enter` hands the terminal to the child |
+| `handoff` | `true` | With `transport: "pty"`, `Enter` attaches to the child (inline, or a full-screen fallback) |
 
-`transport: "pty"` needs the optional `node-pty`, `@xterm/headless` and `@xterm/addon-serialize` packages. When they are missing, or Pi is not in its interactive TUI, Tasks run over RPC and their transcript is reconstructed from the event stream. `transport: "rpc"` forces that path; `handoff: false` keeps the PTY child but uses the reconstructed view for Attach.
+`transport: "pty"` needs the optional `node-pty`, `@xterm/headless` and `@xterm/addon-serialize` packages. When they are missing, or Pi is not in its interactive TUI, Tasks run over RPC and their transcript is reconstructed from the event stream. `transport: "rpc"` forces that path; `handoff: false` keeps the PTY child but uses the reconstructed view for Attach. A mirror that cannot expose cells still attaches, through the full-screen handoff.
 
 ## Worktrees, orphans, and what you will see
 
@@ -138,7 +140,7 @@ Subagents
   General · Summarize the docs folder · done · 12s · 2.1k tok
 ```
 
-Enter Attaches to that transcript; under PTY it hands over the terminal instead. Esc closes. This is the only way back to a finished Task once its row has left the Agent List, and it matches Claude's `/tasks` route.
+Enter Attaches to that Task; under PTY it opens the child's screen inline (or takes the terminal when compositing is unsupported). Esc closes. This is the only way back to a finished Task once its row has left the Agent List, and it matches Claude's `/tasks` route.
 
 ## Keys
 
@@ -148,11 +150,14 @@ Enter Attaches to that transcript; under PTY it hands over the terminal instead.
 | `↑` `↓` | Agent List | Move the selection |
 | `Enter` | Agent List | View the selected Task, or `main` to return |
 | `x` | Agent List | Stop the selected Task |
-| `Esc` | Agent List | Leave the list |
+| `Esc` | Agent List | Leave the list; a live child keeps running |
 | `Enter` | Subagent view | Steer, queue (per `messageMode`), or resume a finished Subagent with that text |
 | `↓` | Subagent view | Focus the Agent List |
-| `Esc` | Subagent view | Return to the Parent without stopping anything |
-| `Ctrl-]` | PTY handoff | Return to the Parent; a live child keeps running, a finished viewer closes |
+| `Esc` | Subagent view | Stop a focused live child; return to the Parent otherwise |
+| `↑` `↓` | Inline child view | Move the Agent List selection; `Enter` switches, `Esc` blurs the list |
+| `Esc` | Inline child view | Stop the focused live child; a finished viewer closes. Child dialogs and `esc to interrupt` keep the key |
+| `Ctrl-]` | PTY view | Return to the Parent; a live child keeps running, a finished viewer closes |
+| `F4` | Inline child view | Scroll the child's local viewport to the bottom |
 | `ctrl+o` | everywhere | Expand tool output, prompts, and results |
 | configured key (`ctrl+shift+a`) | anywhere | Focus the list directly |
 
@@ -161,7 +166,9 @@ Terminals using the Kitty keyboard protocol send a release event for every press
 ## Known limits
 
 - The view swap depends on Pi's internal layout; it refuses to draw and warns when the layout is unrecognised.
-- PTY handoff only exists in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
+- PTY views only exist in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
+- The inline child screen is an emulated viewport: text, colours and cursor are reproduced, but images, OSC 8 links, OSC 52 clipboard writes, terminal title/bell side effects, IME cursor placement and a child's alternate-screen scrollback are not. A mirror without cell snapshots falls back to the full-screen handoff instead of failing.
 - The footer always describes the Parent session.
+- `Esc` stops a focused live child, as Claude does. A child dialog or `esc to interrupt` hint keeps the key, but that guard is a heuristic over the visible screen; a forwarded RPC dialog owns the keyboard while it is open. `x` in the Agent List is the explicit stop.
 - A resumed Subagent keeps the prompt it started with: `--append-system-prompt` is not applied twice, so edits to the agent file affect new Tasks only (ADR 0008).
 - Widths below ~60 columns are tested for truncation but are cramped by design.

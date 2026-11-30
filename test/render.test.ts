@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	agentListHint,
 	agentListLayout,
 	agentListLines,
 	deliveryHeadline,
@@ -48,12 +49,17 @@ const rows = (tasks: Task[], selected: number): AgentRow[] => [
 	...tasks.map((entry, index) => ({ kind: "task" as const, task: entry, selected: selected === index + 1 })),
 ];
 
-test("selected and hovered rows use the native selection background", () => {
+test("keyboard selection is the marker; only mouse hover uses the native background", () => {
 	const themed: RenderEnv = { ...env, style: { ...env.style, bg: (token, text) => `[${token}]${text}` } };
-	const list: AgentRow[] = [{ kind: "main", selected: true }, { kind: "task", task: task(), selected: false, hovered: true }];
+	const list: AgentRow[] = [
+		{ kind: "main", selected: true },
+		{ kind: "task", task: task(), selected: true },
+		{ kind: "task", task: task({ id: "sa-2" }), selected: false, hovered: true },
+	];
 	const lines = agentListLines(list, { width: 120, now: 2000, maxRows: 8, env: themed });
-	assert.match(lines[0]!, /^\[selectedBg\]/);
-	assert.match(lines[1]!, /^\[selectedBg\]/);
+	assert.doesNotMatch(lines[0]!, /^\[selectedBg\]/, "main selection is a marker only");
+	assert.doesNotMatch(lines[1]!, /^\[selectedBg\]/, "task selection is a marker only");
+	assert.match(lines[2]!, /^\[selectedBg\]/, "hover keeps pointer feedback");
 });
 
 test("elapsed times read naturally", () => {
@@ -71,8 +77,35 @@ test("tool calls are described the way the built-in rows describe them", () => {
 	assert.equal(formatToolCall("mystery", { nth: 1 }), "mystery");
 });
 
+test("hints sit above the list and describe the current focus", () => {
+	assert.equal(agentListHint({ focused: true, childOpen: true, liveSelection: true }), "↑↓ select · enter switch · x stop · esc focus child");
+	assert.equal(agentListHint({ focused: true, childOpen: true, liveSelection: false }), "↑↓ select · enter switch · esc focus child");
+	assert.equal(agentListHint({ focused: true, liveSelection: false }), "↑↓ select · enter view · esc close list");
+	assert.equal(agentListHint({ focused: false, childOpen: true, childFocused: true, liveSelection: true }), "esc stop agent · ↓ list");
+	assert.equal(agentListHint({ focused: false, childOpen: true, childFocused: true, liveSelection: false }), "↓ list");
+	assert.equal(agentListHint({ focused: false, activeCount: 2 }), "2 running · ↓ to manage");
+	assert.equal(agentListHint({ focused: false, activeCount: 0 }), undefined);
+});
+
 test("the Agent List is absent when no subagent exists", () => {
 	assert.deepEqual(agentListLines([{ kind: "main", selected: false }], { width: 80, now: 0, maxRows: 8, env }), []);
+});
+
+test("main shows an active/inactive glyph next to the selection marker", () => {
+	const active = agentListLines([{ kind: "main", selected: true, active: true }, { kind: "task", task: task(), selected: false }], {
+		width: 120,
+		now: 2_000,
+		maxRows: 8,
+		env,
+	});
+	const inactive = agentListLines([{ kind: "main", selected: false, active: false }, { kind: "task", task: task(), selected: true }], {
+		width: 120,
+		now: 2_000,
+		maxRows: 8,
+		env,
+	});
+	assert.match(active[0] ?? "", /^\{accent:❯ \}\{accent:●\} \{accent:\*main\*\}$/);
+	assert.match(inactive[0] ?? "", /^  \{dim:◯\} \{dim:main\}$/);
 });
 
 test("rows show the agent, task title, state, and elapsed time", () => {

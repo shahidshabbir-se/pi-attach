@@ -177,8 +177,8 @@ export function loadAgentsFromDir(dir: string, source: "builtin" | "user"): Agen
 /** User definitions win over bundled ones with the same name. */
 export function mergeAgents(bundled: readonly AgentDefinition[], user: readonly AgentDefinition[]): AgentDefinition[] {
 	const byName = new Map<string, AgentDefinition>();
-	for (const agent of bundled) byName.set(agent.name, agent);
-	for (const agent of user) byName.set(agent.name, agent);
+	for (const agent of bundled) byName.set(agent.name.toLowerCase(), agent);
+	for (const agent of user) byName.set(agent.name.toLowerCase(), agent);
 	return Array.from(byName.values());
 }
 

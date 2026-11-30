@@ -4,7 +4,7 @@ Claude Code's behaviour is the reference: a subagent may spawn subagents up to `
 
 Shipping only the guard would have produced the worst version of that: nesting that runs, costs money, and shows nothing. Three pieces had to exist together.
 
-**The limit withholds the tool.** A child carries `PI_SUBAGENT_DEPTH`; the extension registers `task` only below `nesting.maxDepth` (default `1`). At the limit the tool is absent, exactly as Claude does it, so the model does not try a call it cannot make.
+**The limit withholds the tool.** A child carries `PI_SUBAGENT_DEPTH`; the extension registers `task` only below `nesting.maxDepth` (default `2`). At the limit the tool is absent, exactly as Claude does it, so the model does not try a call it cannot make.
 
 **Depth is visible.** A child publishes its own live Task list to a ledger file beside its session, and the Parent draws those rows indented under it with a `(+N)` count. This is the piece that makes nesting legible: without it the Parent shows one row while three agents spend tokens. Nested rows are informational — the transcript lives in another process — and the parent row is the one to attach to or stop.
 
@@ -12,4 +12,4 @@ Shipping only the guard would have produced the worst version of that: nesting t
 
 Two things are still not shared, and the ADR says so rather than implying otherwise: concurrency and `maxTokensPerTask` are per-registry, so a tree can spend more than one Task's budget, and the ledger is presentation only — it never drives delivery.
 
-Consequence: `nesting.maxDepth` is a supported knob rather than a hidden one, the default stays at `1` because nesting multiplies context cost and the model decides when to nest, and a raised depth produces the same tree-with-counts shape Claude users expect.
+Consequence: `nesting.maxDepth` is a supported knob rather than a hidden one, the default is `2`, allowing one nested level while bounding context cost, and the visible tree produces the same tree-with-counts shape Claude users expect.

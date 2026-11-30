@@ -19,6 +19,17 @@ export interface TerminalSize {
 	rows: number;
 }
 
+/** A rendered viewport, already styled with SGR sequences. */
+export interface ScreenFrame {
+	/** Exactly `rows` lines, each at most `cols` visible columns. */
+	lines: string[];
+	/** Cursor position relative to the viewport, even when the cursor is hidden. */
+	cursor: { x: number; y: number } | undefined;
+	alternate: boolean;
+	viewportY: number;
+	baseY: number;
+}
+
 /** The slice of a headless terminal emulator the mirror needs. */
 export interface MirrorScreen {
 	/** Feed bytes to the emulator. `callback` fires once they have been parsed. */
@@ -26,6 +37,15 @@ export interface MirrorScreen {
 	resize(cols: number, rows: number): void;
 	/** Serialize the active screen. Modes are replayed by `PtyMirror`, not here. */
 	serialize(): string;
+	/**
+	 * Render the active viewport into styled lines for an inline composite view.
+	 * Optional: mirrors built on a pure serializer (or a test double) can be
+	 * used for handoff without supporting compositing.
+	 */
+	frame?(cursorMarker?: string): ScreenFrame | undefined;
+	/** Move the local scrollback viewport; no-op when the screen has none. */
+	scrollLines?(amount: number): void;
+	scrollToBottom?(): void;
 	dispose?(): void;
 }
 
@@ -176,6 +196,29 @@ export class PtyMirror {
 		return this.screen.serialize();
 	}
 
+	/** Whether the injected screen can expose a viewport for inline drawing. */
+	supportsFrame(): boolean {
+		return typeof this.screen.frame === "function";
+	}
+
+	/**
+	 * Render the current viewport for an inline composite view. Returns
+	 * undefined when the injected screen cannot expose cells (it is then still
+	 * usable for a full-screen handoff, which only needs `serialize()`).
+	 */
+	frame(cursorMarker = ""): ScreenFrame | undefined {
+		return this.screen.frame?.(cursorMarker);
+	}
+
+	/** Scroll the child's local scrollback, if the screen kept any. */
+	scrollLines(amount: number): void {
+		this.screen.scrollLines?.(amount);
+	}
+
+	scrollToBottom(): void {
+		this.screen.scrollToBottom?.();
+	}
+
 	/**
 	 * Terminal modes to restore before painting `serialize()`.
 	 *
@@ -209,11 +252,30 @@ export class PtyMirror {
 		return [...this._pendingQueries];
 	}
 
-	/** Take the queries to re-ask the real terminal after a reattach. */
-	takePendingQueries(): string {
-		const queries = this._pendingQueries.splice(0);
-		this._pendingQuerySet.clear();
-		return queries.join("");
+	/**
+	 * Take the queries to re-ask the real terminal after a reattach. An optional
+	 * predicate leaves queries it cannot answer queued for the next handoff, so
+	 * composite views do not swallow a query the real terminal could have
+	 * answered.
+	 */
+	takePendingQueries(accept?: (query: string) => boolean): string {
+		if (!accept) {
+			const queries = this._pendingQueries.splice(0);
+			this._pendingQuerySet.clear();
+			return queries.join("");
+		}
+		const taken: string[] = [];
+		const kept: string[] = [];
+		for (const query of this._pendingQueries) {
+			if (accept(query)) {
+				taken.push(query);
+				this._pendingQuerySet.delete(query);
+			} else {
+				kept.push(query);
+			}
+		}
+		this._pendingQueries.splice(0, this._pendingQueries.length, ...kept);
+		return taken.join("");
 	}
 
 	clearPendingQueries(): void {
@@ -381,6 +443,99 @@ export interface XtermMirrorOptions extends TerminalSize {
 	scrollback?: number;
 }
 
+function sgrColor(mode: number, value: number, foreground: boolean): string {
+	if (mode === 2) {
+		const red = (value >> 16) & 0xff;
+		const green = (value >> 8) & 0xff;
+		const blue = value & 0xff;
+		return `${foreground ? 38 : 48};2;${red};${green};${blue}`;
+	}
+	if (mode === 1) {
+		if (value < 8) return String((foreground ? 30 : 40) + value);
+		if (value < 16) return String((foreground ? 90 : 100) + value - 8);
+		return `${foreground ? 38 : 48};5;${value}`;
+	}
+	return "";
+}
+
+function cellSgr(cell: XtermCell): string {
+	const parts: string[] = [];
+	if (cell.isBold()) parts.push("1");
+	if (cell.isDim()) parts.push("2");
+	if (cell.isItalic()) parts.push("3");
+	if (cell.isUnderline()) parts.push("4");
+	if (cell.isBlink()) parts.push("5");
+	if (cell.isInverse()) parts.push("7");
+	if (cell.isInvisible()) parts.push("8");
+	if (cell.isStrikethrough()) parts.push("9");
+	if (cell.isOverline()) parts.push("53");
+
+	const fg = cell.isFgDefault() ? "" : sgrColor(cell.isFgPalette() ? 1 : cell.isFgRGB() ? 2 : 0, cell.getFgColor(), true);
+	const bg = cell.isBgDefault() ? "" : sgrColor(cell.isBgPalette() ? 1 : cell.isBgRGB() ? 2 : 0, cell.getBgColor(), false);
+	if (fg) parts.push(fg);
+	if (bg) parts.push(bg);
+	return parts.join(";");
+}
+
+/** Render xterm's active viewport into the same shape as `MirrorScreen.frame`. */
+function xtermFrame(terminal: XtermTerminal, cursorMarker: string): ScreenFrame {
+	const buffer = terminal.buffer.active;
+	const cols = terminal.cols;
+	const rows = terminal.rows;
+	const nullCell = buffer.getNullCell();
+	const cursorRow = buffer.baseY + buffer.cursorY - buffer.viewportY;
+	const cursorCol = buffer.cursorX;
+	const cursor = { x: Math.max(0, Math.min(cols - 1, cursorCol)), y: cursorRow };
+	const lines: string[] = [];
+
+	for (let row = 0; row < rows; row += 1) {
+		const line = buffer.getLine(buffer.viewportY + row);
+		let output = "";
+		let currentStyle = "\u0000";
+		let used = 0;
+		for (let col = 0; col < cols; ) {
+			const cell = line?.getCell(col, nullCell);
+			if (!cell) {
+				if (currentStyle !== "") {
+					output += "\x1b[0m";
+					currentStyle = "";
+				}
+				output += " ".repeat(Math.max(0, cols - used));
+				used = cols;
+				break;
+			}
+			const width = cell.getWidth();
+			if (width <= 0) {
+				col += 1;
+				continue;
+			}
+			const chars = cell.getChars() || " ";
+			const style = cellSgr(cell);
+			if (style !== currentStyle) {
+				output += style ? `\x1b[0;${style}m` : "\x1b[0m";
+				currentStyle = style;
+			}
+			if (cursorMarker && row === cursorRow && col === cursorCol) output += cursorMarker;
+			output += chars;
+			used += width;
+			col += width;
+		}
+		// xterm puts the cursor at `cols` after writing the last column; show the
+		// hardware cursor there too, for IME and cursor-following terminals.
+		if (cursorMarker && row === cursorRow && cursorCol >= cols) output += cursorMarker;
+		if (currentStyle !== "") output += "\x1b[0m";
+		lines.push(output);
+	}
+
+	return {
+		lines,
+		cursor: cursorRow >= 0 && cursorRow < rows ? cursor : undefined,
+		alternate: buffer.type === "alternate",
+		viewportY: buffer.viewportY,
+		baseY: buffer.baseY,
+	};
+}
+
 /**
  * Create the screen half of an xterm-backed mirror.
  *
@@ -429,6 +584,15 @@ export function createXtermScreen(options: XtermMirrorOptions): MirrorScreen {
 			const alternate = serialized.lastIndexOf(marker);
 			return alternate >= 0 ? serialized.slice(alternate + marker.length) : serialized;
 		},
+		frame(cursorMarker = "") {
+			return xtermFrame(terminal, cursorMarker);
+		},
+		scrollLines(amount) {
+			terminal.scrollLines(amount);
+		},
+		scrollToBottom() {
+			terminal.scrollToBottom();
+		},
 		dispose() {
 			terminal.dispose();
 		},
@@ -447,10 +611,53 @@ export function createXtermMirror(options: XtermMirrorOptions): PtyMirror {
 }
 
 interface XtermTerminal {
+	readonly cols: number;
+	readonly rows: number;
+	readonly buffer: { active: XtermBuffer };
 	write(data: string, callback?: () => void): void;
 	resize(cols: number, rows: number): void;
+	scrollLines(amount: number): void;
+	scrollToBottom(): void;
 	loadAddon(addon: XtermSerializer): void;
 	dispose(): void;
+}
+
+interface XtermBuffer {
+	readonly type: "normal" | "alternate";
+	readonly cursorX: number;
+	readonly cursorY: number;
+	readonly viewportY: number;
+	readonly baseY: number;
+	getLine(y: number): XtermLine | undefined;
+	getNullCell(): XtermCell;
+}
+
+interface XtermLine {
+	getCell(x: number, cell?: XtermCell): XtermCell | undefined;
+}
+
+interface XtermCell {
+	getWidth(): number;
+	getChars(): string;
+	getFgColorMode(): number;
+	getBgColorMode(): number;
+	getFgColor(): number;
+	getBgColor(): number;
+	isBold(): number;
+	isItalic(): number;
+	isDim(): number;
+	isUnderline(): number;
+	isBlink(): number;
+	isInverse(): number;
+	isInvisible(): number;
+	isStrikethrough(): number;
+	isOverline(): number;
+	isFgDefault(): boolean;
+	isBgDefault(): boolean;
+	isFgRGB(): boolean;
+	isBgRGB(): boolean;
+	isFgPalette(): boolean;
+	isBgPalette(): boolean;
 }
 
 interface XtermSerializer {

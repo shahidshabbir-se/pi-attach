@@ -4,6 +4,13 @@ Research question: could pi-attach's Subagent view be the child's **actual `pi` 
 TUI** — the child's own editor, slash commands, dialogs, loaders and theme — instead of the
 current RPC transcript re-rendered with Pi's components?
 
+**Status update:** Option C is no longer only a research option. pi-attach now ships an
+inline composite view (`src/pty-composite.ts`) that reuses the live PTY and mirror, gives the
+child the same full conversation area as the main agent with the Agent List below it, and
+falls back to Option A's handoff when the mirror cannot expose screen cells. The analysis
+below predates that implementation and is kept as the decision record for why it is
+emulation, not native rendering.
+
 Version checked: `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` **1.7.0**,
 installed under `~/.npm-global/lib/node_modules/`; upstream `main` at commit `dfe4849` is the
 same version (`packages/*/package.json` both say `1.7.0`) and its docs are byte-identical to

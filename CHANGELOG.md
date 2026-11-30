@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1] - 2026-11-30
+
+- Type `@` in the editor to pick a declared agent. `explore`, `general-purpose` and user agents stack above file suggestions; choosing one inserts `@explore ` and the Parent delegates with its own prompt. `@agent-Explore` is accepted as an explicit alias.
+- Attach now gives a live PTY child the whole area the Parent uses for its own conversation and editor, with its own Pi TUI, editor and footer intact instead of a small panel with duplicate navigation chrome. The Parent Agent List stays below; the list keeps focus when the child opens, as in Claude, so `↑`/`↓` move its selection, `Enter` switches agents or selects `main` to return, and `Esc` only blurs. A second `Esc` on the focused live child stops it (a child dialog or `esc to interrupt` keeps the key), while `Ctrl-]` always returns without stopping the child. A Task that settles closes its inline view so the Delivery arrives. Keys, paste, mouse, wheel, resize and scroll go to the child. Sessions whose mirror cannot expose cells safely fall back to the existing full-screen handoff.
+- The Agent List follows Claude's presentation: `● main`/`◯ main` for the active view, `❯` for keyboard selection without a full-row background, mouse hover on Pi's themed background, and contextual navigation hints above the list.
+- Finished PTY Tasks reopen their real Pi session in the same inline view.
+- Default nesting depth is 2, allowing one nested Subagent level.
+
 ## [0.3.0] - 2026-11-30
 
 - Run interactive Subagents in native Pi TUIs using PTYs by default; detach with Ctrl-] and reattach while work continues.

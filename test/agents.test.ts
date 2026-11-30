@@ -8,11 +8,11 @@ import { BUNDLED_AGENTS_DIR, findAgent, formatRoster, loadAgentsFromDir, mergeAg
 const agentFile = (name: string, description: string, extra = "") =>
 	`---\nname: ${name}\ndescription: ${description}\n${extra}---\n\nPrompt for ${name}.\n`;
 
-test("the extension ships Explore and general-purpose definitions", () => {
+test("the extension ships explore and general-purpose definitions", () => {
 	const bundled = loadAgentsFromDir(BUNDLED_AGENTS_DIR, "builtin");
-	assert.deepEqual(bundled.map((agent) => agent.name).sort(), ["Explore", "general-purpose"]);
+	assert.deepEqual(bundled.map((agent) => agent.name).sort(), ["explore", "general-purpose"]);
 
-	const explore = bundled.find((agent) => agent.name === "Explore")!;
+	const explore = bundled.find((agent) => agent.name === "explore")!;
 	assert.equal(explore.source, "builtin");
 	assert.deepEqual(explore.tools, ["read", "grep", "find", "ls", "bash"]);
 	assert.match(explore.systemPrompt, /READ-ONLY/);
@@ -39,7 +39,7 @@ test("a user definition overrides a bundled one with the same name", () => {
 });
 
 test("agent names resolve case-insensitively", () => {
-	assert.equal(findAgent("explore")?.name, "Explore");
+	assert.equal(findAgent("explore")?.name, "explore");
 	assert.equal(findAgent("GENERAL-PURPOSE")?.name, "general-purpose");
 	assert.equal(findAgent("nope"), undefined);
 });

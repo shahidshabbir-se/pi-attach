@@ -245,16 +245,20 @@ export function agentListLayout(
 	const start = Math.min(Math.max(0, selectedIndex - windowSize + 1), Math.max(0, tasks.length - windowSize));
 	const visible = tasks.slice(start, start + windowSize);
 
-	// The Parent row carries no state glyph: the dot belongs to Task status.
+	// The Parent row shows whether main is the active view. Task glyphs still
+	// describe Task state, so the active marker is the same shape Claude uses.
 	const main = rows.find((row) => row.kind === "main");
 	const mainMarker = main?.selected ? env.style.fg("accent", "❯ ") : "  ";
+	const mainGlyph = main?.active ? env.style.fg("accent", "●") : env.style.fg("dim", "◯");
 	const mainLabel = main?.active ? env.style.fg("accent", env.style.bold("main")) : env.style.fg("dim", "main");
 	const measure = env.measure ?? ((text: string) => text.length);
+	// Keyboard selection is the `❯` marker alone. Mouse hover keeps Pi's native
+	// selected-row background, so pointer feedback is not lost.
 	const highlight = (line: string, enabled: boolean): string => {
 		if (!enabled || !env.style.bg) return line;
 		return env.style.bg("selectedBg", line + " ".repeat(Math.max(0, width - measure(line))));
 	};
-	const lines: string[] = [highlight(env.fit(`${mainMarker}${mainLabel}`, width), Boolean(main?.selected || main?.hovered))];
+	const lines: string[] = [highlight(env.fit(`${mainMarker}${mainGlyph} ${mainLabel}`, width), Boolean(main?.hovered))];
 	const hit: Array<string | null> = ["main"];
 	if (start > 0) {
 		lines.push(env.fit(env.style.fg("dim", `  +${start} more`), width));
@@ -277,7 +281,7 @@ export function agentListLayout(
 		const count = row.descendants ? env.style.fg("dim", ` (+${row.descendants})`) : "";
 		const left = env.fit(`${marker}${indent}${glyph} ${agentName}${label}${count}`, Math.max(1, width - suffixWidth - 2));
 		const gap = " ".repeat(Math.max(2, width - measure(left) - suffixWidth));
-		lines.push(highlight(env.fit(`${left}${gap}${meta}`, width), depth === 0 && (row.selected || Boolean(row.hovered))));
+		lines.push(highlight(env.fit(`${left}${gap}${meta}`, width), depth === 0 && Boolean(row.hovered)));
 		hit.push(depth > 0 ? null : task.id);
 	}
 
@@ -288,6 +292,41 @@ export function agentListLayout(
 	}
 
 	return { lines, hit };
+}
+
+/**
+ * Contextual key hints for the Agent List, drawn above its rows.
+ *
+ * Focus is separate from the active view: the list owns the arrows after a
+ * child opens, and Esc only blurs it. When the child owns input, the hint says
+ * that Esc is destructive so the stop is never a surprise.
+ */
+export interface AgentListHintOptions {
+	/** The list owns the keyboard. */
+	focused: boolean;
+	/** An inline child view is open below the list. */
+	childOpen?: boolean;
+	/** The child, not the list, owns the keyboard. */
+	childFocused?: boolean;
+	/** The selected Task (or viewed child) is running or queued. */
+	liveSelection?: boolean;
+	/** Number of live Tasks, for the unfocused summary. */
+	activeCount?: number;
+}
+
+export function agentListHint(options: AgentListHintOptions): string | undefined {
+	const live = options.liveSelection === true;
+	if (options.focused) {
+		const parts = ["↑↓ select", options.childOpen ? "enter switch" : "enter view"];
+		if (live) parts.push("x stop");
+		parts.push(options.childOpen ? "esc focus child" : "esc close list");
+		return parts.join(" · ");
+	}
+	if (options.childOpen && options.childFocused) {
+		return live ? "esc stop agent · ↓ list" : "↓ list";
+	}
+	const active = options.activeCount ?? 0;
+	return active > 0 ? `${active} running · ↓ to manage` : undefined;
 }
 
 /**

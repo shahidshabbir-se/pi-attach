@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import struct
@@ -18,6 +19,12 @@ import termios
 import time
 
 EXTENSION = Path(__file__).resolve().parent.parent / "index.ts"
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def visible(data):
+    return ANSI.sub("", data.decode("utf-8", "replace"))
 
 
 def exercise(mode):
@@ -100,9 +107,9 @@ def exercise(mode):
                 Path(f"{capture}-{mode}-parent.ansi").write_bytes(output)
             # /agents is the way back to a finished Task.
             os.write(master, b"/agents")
-            collect(0.2)
+            collect(0.4)
             os.write(master, b"\r")
-            collect(0.6)
+            collect(0.8)
             assert b"Subagents" in output, f"{mode}: /agents did not open a picker"
             os.write(master, b"\r")
             collect(0.6)
@@ -118,6 +125,66 @@ def exercise(mode):
             if capture:
                 Path(f"{capture}-{mode}-expanded.ansi").write_bytes(output)
             assert b"esc main" in output, f"{mode}: child view did not appear"
+
+            # Claude parity: the Agent List keeps focus when a child opens, the
+            # Parent row reads ◯ main, keyboard selection is the ❯ marker, and
+            # the contextual hint sits above the list.
+            screen = visible(output)
+            assert "esc focus child" in screen, f"{mode}: list did not open focused with a hint"
+            assert "◯ main" in screen, f"{mode}: inactive main glyph missing"
+            assert "❯" in screen, f"{mode}: selection marker missing"
+
+            # Pi's ctrl+o belongs to the child and blurred the list; Down on an
+            # empty editor focuses it again, as it does from main.
+            before_focus = len(output)
+            for _ in range(2):
+                os.write(master, b"\x1b[B")
+                collect(0.3)
+            assert "esc focus child" in visible(output[before_focus:]), f"{mode}: Down did not refocus the list"
+
+            # Esc with the list focused blurs only: the child stays on screen.
+            before_blur = len(output)
+            os.write(master, b"\x1b")
+            collect(0.5)
+            assert b"PROBE_PARENT_TRANSCRIPT" not in output[before_blur:], f"{mode}: first Esc left the child"
+
+            # A finished viewer closes on the next Esc, with no Task to stop.
+            before_close = len(output)
+            os.write(master, b"\x1b")
+            collect(0.6)
+            if mode == "fullscreen" and b"PROBE_PARENT_TRANSCRIPT" not in output[before_close:]:
+                for _ in range(4):
+                    os.write(master, b"\x1b[5~")  # page up in fullscreen transcript
+                    collect(0.2)
+            assert b"PROBE_PARENT_TRANSCRIPT" in output[before_close:], f"{mode}: second Esc did not close the finished viewer"
+
+            # Returning to main is explicit: select `main` with Up, then Enter.
+            before_return = len(output)
+            os.write(master, b"/agents")
+            collect(0.4)
+            os.write(master, b"\r")
+            collect(0.8)
+            os.write(master, b"\r")  # choose the finished Task
+            collect(0.8)
+            os.write(master, b"\x1b[A")
+            collect(0.2)
+            os.write(master, b"\r")
+            collect(0.6)
+            if mode == "fullscreen" and b"PROBE_PARENT_TRANSCRIPT" not in output[before_return:]:
+                for _ in range(4):
+                    os.write(master, b"\x1b[5~")
+                    collect(0.2)
+            assert b"PROBE_PARENT_TRANSCRIPT" in output[before_return:], f"{mode}: main + Enter did not return"
+
+            # Steering still goes to the child, not to the Parent session. Then
+            # Esc on the focused child either stops the resumed Task or closes a
+            # viewer that had already settled; both restore the Parent.
+            os.write(master, b"/agents")
+            collect(0.4)
+            os.write(master, b"\r")
+            collect(0.8)
+            os.write(master, b"\r")  # choose the finished Task
+            collect(0.8)
             os.write(master, b"PROBE_FAILED_STEER")
             collect(0.1)
             os.write(master, b"\r")
@@ -131,14 +198,12 @@ def exercise(mode):
             os.write(master, b"\x1b")
             collect(0.6)
             if mode == "fullscreen" and b"PROBE_PARENT_TRANSCRIPT" not in output[before:]:
-                # Resuming the finished Task can add a Delivery below the Parent's
-                # first message, pushing it above the fullscreen viewport.
                 for _ in range(4):
-                    os.write(master, b"\x1b[5~")  # page up in fullscreen transcript
+                    os.write(master, b"\x1b[5~")
                     collect(0.2)
-            assert b"PROBE_PARENT_TRANSCRIPT" in output[before:], f"{mode}: parent transcript was not restored"
+            assert b"PROBE_PARENT_TRANSCRIPT" in output[before:], f"{mode}: focused-child Esc did not restore the Parent"
             assert proc.poll() is None, f"{mode}: Pi exited unexpectedly"
-            print(f"PASS {mode}: open child and return to main")
+            print(f"PASS {mode}: list focus, Esc blur/close, main+Enter, focused-child Esc")
         except AssertionError:
             _dump()
             raise

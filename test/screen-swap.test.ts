@@ -30,6 +30,86 @@ test("switches the chat without replacing the editor, and restores the original"
   assert.equal(f.pending.render, pendingRender);
 });
 
+test("a different component can reuse the chat slot and is restored the same way", () => {
+  const f = fixture(); const transcript = component(); const composite = component();
+  const swap = createScreenSwap(f.tui, f.selector, transcript)!;
+  assert.equal(swap.activateWith(composite), true);
+  assert.equal(f.doc.children[2], composite);
+  assert.equal(swap.activateWith(composite), true, "re-showing the current component is idempotent");
+  swap.restore();
+  assert.equal(f.doc.children[2], f.chat);
+  assert.equal(swap.activate(), true, "the transcript can be shown again after a composite closes");
+  assert.equal(f.doc.children[2], transcript);
+  swap.restore();
+});
+
+test("a full child can hide the Parent header without leaking it back", () => {
+  const f = fixture(); const composite = component();
+  const header = f.doc.children[0] as any; const loaded = f.doc.children[1] as any;
+  const headerRender = header.render; const loadedRender = loaded.render;
+  const swap = createScreenSwap(f.tui, f.selector, component())!;
+  assert.equal(swap.activateWith(composite, { hideDocumentChrome: true }), true);
+  assert.deepEqual(header.render(), []);
+  assert.deepEqual(loaded.render(), []);
+  swap.restore();
+  assert.equal(header.render, headerRender);
+  assert.equal(loaded.render, loadedRender);
+  assert.equal(swap.activateWith(composite), true, "the normal transcript swap keeps the header");
+  assert.deepEqual(header.render(), ["original"]);
+  swap.restore();
+});
+
+test("a fullscreen child claims the reserved transcript row and restores it exactly", () => {
+  const f = fixture(); const composite = component();
+  const transcriptEntries: any = { component: { ...component(), children: [f.doc] }, basis: 0, grow: 1, shrink: 1, minSize: 1 };
+  f.tui.mode = "fullscreen";
+  f.tui.layoutRoot = { entries: [transcriptEntries, { component: component(), minSize: 1 }] };
+  const swap = createScreenSwap(f.tui, f.selector, component())!;
+  assert.equal(swap.activateWith(composite, { hideDocumentChrome: true }), true, "hiding the document claims its viewport");
+  assert.equal(transcriptEntries.minSize, 0);
+  assert.equal(f.doc.children[2], composite);
+  swap.restore();
+  assert.equal(transcriptEntries.minSize, 1);
+  assert.equal(f.doc.children[2], f.chat);
+  assert.equal(swap.activate(), true, "the normal transcript swap does not claim the viewport");
+  assert.equal(transcriptEntries.minSize, 1);
+  swap.restore();
+});
+
+test("a fullscreen claim can be refused without touching the Parent", () => {
+  const f = fixture();
+  f.tui.mode = "fullscreen";
+  f.tui.layoutRoot = { entries: [{ component: component(), minSize: 1 }, { component: component(), minSize: 1 }] };
+  const swap = createScreenSwap(f.tui, f.selector, component())!;
+  assert.equal(swap.activateWith(component(), { hideDocumentChrome: true }), false, "an unrecognised transcript entry is not assumed");
+  assert.equal(f.doc.children[2], f.chat);
+  assert.deepEqual(f.pending.render(), ["original"]);
+});
+
+test("an explicit takeViewport=false leaves the transcript row alone", () => {
+  const f = fixture(); const entry: any = { component: { ...component(), children: [f.doc] }, minSize: 1 };
+  f.tui.mode = "fullscreen";
+  f.tui.layoutRoot = { entries: [entry, { component: component(), minSize: 1 }] };
+  const swap = createScreenSwap(f.tui, f.selector, component())!;
+  assert.equal(swap.activateWith(component(), { hideDocumentChrome: true, takeViewport: false }), true);
+  assert.equal(entry.minSize, 1);
+  swap.restore();
+});
+
+
+test("claiming the viewport drops Pi's leading above-editor spacer and restores it", () => {
+  const f = fixture(); const above = f.tui.children[3] as any;
+  const original = () => ["", "  main", "❯ Explore"];
+  above.render = original;
+  const swap = createScreenSwap(f.tui, f.selector, component())!;
+  assert.equal(swap.activateWith(component(), { hideDocumentChrome: true }), true);
+  assert.deepEqual(above.render(), ["  main", "❯ Explore"], "the top gap row is not drawn");
+  assert.equal(swap.activateWith(component(), { hideDocumentChrome: true, takeViewport: false }), true);
+  assert.deepEqual(above.render(), ["", "  main", "❯ Explore"], "opting out keeps the spacer");
+  swap.restore();
+  assert.equal(above.render, original);
+});
+
 test("refuses unexpected layouts without mutation", () => {
   const f = fixture(); f.tui.children.pop();
   assert.equal(createScreenSwap(f.tui, f.selector, component()), undefined);
