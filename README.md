@@ -14,7 +14,7 @@ Then just ask for help:
 
 ## Why another subagents package
 
-Most manage agents as rows in a dashboard. pi-attach treats a Subagent as a **whole Pi session you can walk into**. Attach and you get exactly what the child sees: its prompt, its Markdown, its tool output, its usage — rendered by Pi's own components, so it looks like Pi, not a re-implementation. Type while it runs and your message steers it. Type after it finishes and it resumes the same session, with everything it already learned.
+Most manage agents as rows in a dashboard. pi-attach treats a Subagent as a **whole Pi session you can walk into**. By default the child is its own interactive `pi` TUI on a pseudo-terminal: Attach hands it the terminal, so you are literally in the child's session. When PTY support is unavailable, Pi reconstructs the same conversation from the child's event stream using its own components. Either way, type while it runs and your message steers it; type after it finishes and it resumes the same session, with everything it already learned.
 
 Writing agents can also work in **isolated git worktrees**, each on its own branch. The delivery reports the changes and a merge command, so you can review and integrate the work when you're ready. Worktrees isolate the working directory, not absolute-path writes; they are not a sandbox.
 
@@ -22,12 +22,12 @@ No tmux. No panes. No overlay. It is drawn by Pi and works in any terminal.
 
 | | pi-attach |
 |---|---|
-| Transport | one `pi --mode rpc` child per Task, isolated context |
-| Navigation | the child's transcript **replaces** the parent's view in place |
+| Transport | one real interactive `pi` per Task on a PTY; RPC fallback when PTY is unavailable |
+| Navigation | the child's TUI **replaces** the parent's view in place |
 | Steering | type in the child's view; `steer` or `queue` |
 | Resume | `--session <file>` on the finished child |
 | Sessions | children write to `<parent session>/subagents`, so `/resume` stays clean |
-| Rendering | Pi's `UserMessageComponent`, Markdown, `ToolExecutionComponent` |
+| Rendering | the child's own Pi TUI, or Pi's components reconstructed from RPC events |
 | Worktrees | Isolated checkout and branch per writing Task; delivery includes changes and a merge command |
 | Limits | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent |
 
@@ -147,6 +147,24 @@ Optional. pi-attach reads the first of:
 | `worktree.cleanup` | `when-clean` | `when-clean`, `always` (commit leftovers, reclaim) or `never` |
 | `worktree.dir` | `~/.pi/agent/worktrees` | Where checkouts are created |
 | `nesting.maxDepth` | `1` | How deep Subagents may delegate; `1` withholds `task` from Subagents |
+| `transport` | `pty` | `pty` runs a real interactive child; `rpc` reconstructs its events in Pi |
+| `handoff` | `true` | With `transport: "pty"`, `Enter` hands the terminal to the child |
+
+`transport: "pty"` is the default. It needs the optional `node-pty`,
+`@xterm/headless` and `@xterm/addon-serialize` packages. It starts each
+Subagent as a real `pi` TUI on a pseudo-terminal; `Enter` suspends Pi and gives
+the child the terminal, and `Ctrl-]` gives it back while the child keeps
+running. If those packages are missing, or Pi is not in its interactive TUI,
+Tasks run over RPC instead, with the child's events reconstructed as a Pi
+transcript. `transport: "rpc"` forces that fallback and needs no native module.
+Fullscreen TUI mode is the tested path; the mirrored screen does not cover
+images, IME cursor placement or scrollback.
+
+A finished PTY Task's `Enter` instead reopens its saved session as a fresh
+`pi --session <file>` TUI. That viewer is a view, not a second Task: it is
+closed before Pi resumes, and the original Task can then be resumed normally.
+If the original child is still shutting down, the view waits for it rather than
+opening a second writer on the same session file.
 
 ## Keys
 
@@ -158,6 +176,7 @@ Optional. pi-attach reads the first of:
 | `x` | Agent List | Stop the selected Task |
 | `Esc` | Agent List | Leave the list |
 | `Enter` | Subagent view | Steer, queue, or resume with the text |
+| `Ctrl-]` | PTY handoff | Give the terminal back to Pi; a live child keeps running, a finished viewer closes |
 | `Esc` | Subagent view | Back to the parent, nothing stopped |
 | `ctrl+o` | everywhere | Expand tool output, prompts and results |
 
@@ -180,6 +199,7 @@ PI_SUBAGENTS_LIVE=1 node --test test/live-rpc.test.ts   # one real child, costs 
 ## Known limits
 
 - The view swap depends on Pi's internal layout. It validates before touching anything, restores exactly what it replaced, and refuses with a warning otherwise — that code lives in one module and is covered by the real-TUI probe.
+- PTY handoff only exists in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
 - The footer always describes the parent session; a child's usage is printed inside its own transcript.
 - Mouse support (click, hover, wheel) is implemented and hit-tested, but has not been observed end to end in this environment.
 

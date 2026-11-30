@@ -47,6 +47,44 @@ test("a finished Task is reconstructed with its transcript", () => {
 	assert.equal(task.transcriptMissing, undefined);
 });
 
+test("a custom Task name survives replay from its persisted entry", () => {
+	const tasks = replayTasks({
+		entries: [
+			// The tool result can be older than the persisted name, or absent.
+			toolResult({ handle: "sa-4", agent: "explore", title: "Map the repo", prompt: "Map the repo" }),
+			snapshot({ id: "sa-4", agent: "explore", name: "Repo Cartographer", title: "Map the repo", prompt: "Map the repo", state: "done" }),
+		],
+		readTranscriptFile: () => undefined,
+	});
+
+	assert.equal(tasks[0]?.name, "Repo Cartographer");
+});
+
+test("an older persisted entry recovers its custom name from the tool result", () => {
+	const tasks = replayTasks({
+		entries: [
+			toolResult({ handle: "sa-5", agent: "explore", name: "Inspect ADR files", title: "Show me every ADR in the repo", prompt: "Show me every ADR in the repo" }),
+			// Written before names were stored on the terminal entry.
+			snapshot({ id: "sa-5", agent: "explore", title: "Show me every ADR in the repo", prompt: "Show me every ADR in the repo", state: "done" }),
+		],
+		readTranscriptFile: () => undefined,
+	});
+
+	assert.equal(tasks[0]?.name, "Inspect ADR files");
+});
+
+test("a Task with no recorded name falls back to its title", () => {
+	const tasks = replayTasks({
+		entries: [
+			toolResult({ handle: "sa-6", agent: "explore", title: "Map the repo", prompt: "Map the repo" }),
+			snapshot({ id: "sa-6", agent: "explore", title: "Map the repo", prompt: "Map the repo", state: "done" }),
+		],
+		readTranscriptFile: () => undefined,
+	});
+
+	assert.equal(tasks[0]?.name, "Map the repo");
+});
+
 test("a missing transcript file is marked, not silently empty", () => {
 	const tasks = replayTasks({
 		entries: [

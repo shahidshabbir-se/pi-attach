@@ -61,6 +61,10 @@ def exercise(mode):
                if key not in ("PI_SUBAGENT_CHILD", "PI_SUBAGENT_DEPTH", "PI_ATTACH_TASK_ID", "PI_ATTACH_LEDGER")}
         env["TERM"] = "xterm-256color"
         env["PI_CODING_AGENT_DIR"] = str(Path(directory) / "agent")
+        # This probe exercises the RPC transcript fallback with fixture sessions.
+        config = Path(directory) / "config.json"
+        config.write_text(json.dumps({"transport": "rpc"}))
+        env["PI_ATTACH_CONFIG"] = str(config)
         proc = subprocess.Popen(["pi", "--tui-mode", mode, "--no-extensions", "--no-mcp", "-e", str(EXTENSION),
                                  "--session", str(parent)], stdin=slave, stdout=slave, stderr=slave,
                                 cwd=directory, env=env, start_new_session=True)

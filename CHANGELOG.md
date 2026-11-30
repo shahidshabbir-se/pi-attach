@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0] - 2026-11-30
+
+- Run interactive Subagents in native Pi TUIs using PTYs by default; detach with Ctrl-] and reattach while work continues.
+- Fall back to RPC and the reconstructed view when PTY support is unavailable or Pi is not interactive.
+- Preserve custom Task names when restoring parent sessions.
+
 ## [0.2.4] - 2026-11-29
 
 - Improve navigation performance for long subagent transcripts by caching transcript bodies and limiting invalidation to the viewed task.

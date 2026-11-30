@@ -103,6 +103,19 @@ export interface LaunchRequest {
 export interface LaunchHandle {
 	/** Send an instruction to the active child run, steering or queueing it. */
 	steer?(message: string, mode?: "steer" | "queue"): Promise<void>;
+	/**
+	 * Called after the child process has exited, when nothing can write to the
+	 * Task environment any more. A launcher that exposes this lets the registry
+	 * reclaim a worktree without pulling the cwd out from under a dying child.
+	 */
+	onExit?(listener: () => void): () => void;
+	/**
+	 * True while the launcher deliberately keeps the child alive after it
+	 * settled, for example because a terminal handoff is attached. The child
+	 * has simply not exited yet, so the release fallback waits instead of
+	 * treating a live process as a lost exit.
+	 */
+	held?(): boolean;
 	/** Stop the child. The launcher may escalate, but must not emit further events afterwards. */
 	stop(): void;
 }
@@ -157,6 +170,13 @@ export interface StartResult {
 	task?: Readonly<Task>;
 	error?: string;
 }
+
+/**
+ * Upper bound on waiting for a launcher's exit signal. If it never arrives,
+ * the Task still finishes, but its environment is retained rather than
+ * reclaimed on a guess. PTY children are SIGTERM/SIGKILL-ed well before this.
+ */
+const ENVIRONMENT_RELEASE_FALLBACK_MS = 30_000;
 
 /** A short, human-readable title from the delegated prompt. */
 export function taskTitle(prompt: string): string {
@@ -279,9 +299,17 @@ export class TaskRegistry {
 		task.partial = reason ? `${output}${output ? "\n\n" : ""}[${reason}]` : output;
 		const handle = this.handles.get(id);
 		this.handles.delete(id);
-		handle?.stop();
 
-		this.settle(task, "stopped");
+		// Subscribe to the launcher's exit signal before stopping it. A stop can
+		// make the exit observable synchronously, and an exit that arrives before
+		// `settle` subscribes would otherwise leave the environment unreleased.
+		if (handle?.onExit && this.environments.has(id)) {
+			this.settle(task, "stopped", handle);
+			handle.stop();
+		} else {
+			handle?.stop();
+			this.settle(task, "stopped", handle);
+		}
 		this.pump();
 		return true;
 	}
@@ -499,38 +527,112 @@ export class TaskRegistry {
 			.trim();
 	}
 
-	private settle(task: Task, state: TerminalState): void {
+	private settle(task: Task, state: TerminalState, handle = this.handles.get(task.id)): void {
 		task.state = state;
 		task.endedAt = this.now();
 		task.activity = undefined;
 		this.handles.delete(task.id);
 
-		// The environment is released before the Delivery is built, so its
-		// branch and diffstat are part of what the Parent reads.
+		// The environment is reclaimed, or deliberately retained, before the
+		// Delivery is built, so its location and diffstat are part of what the
+		// Parent reads.
 		const environment = this.environments.get(task.id);
 		this.environments.delete(task.id);
-		if (environment) {
-			try {
-				task.environmentNote = environment.release(state).note;
-			} catch (error) {
-				task.environmentNote = [`Could not reclaim the environment: ${error instanceof Error ? error.message : String(error)}`];
+
+		const finish = (releaseEnvironment: boolean) => {
+			if (environment) {
+				if (!releaseEnvironment) {
+					// The child never confirmed it exited. Removing a worktree out from
+					// under a live process is worse than leaving it behind, so retain it
+					// and say where it is. The worktree marker still lets a later Pi
+					// startup reap it once this Parent is gone.
+					task.environmentNote = retainedEnvironmentNote(environment);
+				} else {
+					try {
+						task.environmentNote = environment.release(state).note;
+					} catch (error) {
+						task.environmentNote = [`Could not reclaim the environment: ${error instanceof Error ? error.message : String(error)}`];
+					}
+				}
 			}
+			this.options.onUpdate?.(task);
+			this.pruneFinished();
+			this.options.onTerminal?.(snapshot(task));
+			this.options.onDelivery?.({
+				taskId: task.id,
+				agent: task.agent,
+				name: task.name,
+				title: task.title,
+				state,
+				content: deliveryText(task),
+				usage: task.usage,
+				elapsedMs: task.startedAt && task.endedAt ? task.endedAt - task.startedAt : undefined,
+			});
+			this.pump();
+		};
+
+		// A PTY child keeps its cwd until the process is really gone. Releasing
+		// a worktree when the agent settles would remove it while the child may
+		// still be flushing its last writes. RPC launchers do not expose
+		// `onExit`, so their behavior is unchanged.
+		if (environment && handle?.onExit) {
+			let finished = false;
+			let unsubscribe: (() => void) | undefined;
+			let timer: NodeJS.Timeout | undefined;
+			const finishOnce = (releaseEnvironment: boolean) => {
+				if (finished) return;
+				finished = true;
+				if (timer) clearTimeout(timer);
+				timer = undefined;
+				unsubscribe?.();
+				unsubscribe = undefined;
+				finish(releaseEnvironment);
+			};
+			unsubscribe = handle.onExit(() => finishOnce(true));
+			if (finished) {
+				unsubscribe?.();
+				return;
+			}
+			// A launcher that never reports its exit must not strand the Task, but
+			// a timeout is not proof that the child is gone. Finish the Task and
+			// retain its environment; never reclaim it on a guess.
+			const armFallback = () => {
+				timer = setTimeout(() => {
+					timer = undefined;
+					if (finished) return;
+					// A held child is alive on purpose (an attached handoff owns the
+					// screen), so its exit is not late, it is simply not expected yet.
+					if (handle.held?.()) {
+						armFallback();
+						return;
+					}
+					finishOnce(false);
+				}, ENVIRONMENT_RELEASE_FALLBACK_MS);
+				timer.unref?.();
+			};
+			armFallback();
+			this.options.onUpdate?.(task);
+			return;
 		}
-		this.options.onUpdate?.(task);
-		this.pruneFinished();
-		this.options.onTerminal?.(snapshot(task));
-		this.options.onDelivery?.({
-			taskId: task.id,
-			agent: task.agent,
-			name: task.name,
-			title: task.title,
-			state,
-			content: deliveryText(task),
-			usage: task.usage,
-			elapsedMs: task.startedAt && task.endedAt ? task.endedAt - task.startedAt : undefined,
-		});
-		this.pump();
+
+		finish(true);
 	}
+}
+
+/**
+ * The Delivery note for an environment kept because its child never confirmed
+ * exit. Releasing it could delete a worktree a live child is still writing to,
+ * so retention is the safe outcome and the Parent is told where the work is.
+ */
+function retainedEnvironmentNote(environment: TaskEnvironment): string[] {
+	if (environment.kind !== "worktree") return [];
+	const branch = environment.branch;
+	const where = branch ? `worktree ${branch} (${environment.cwd})` : environment.cwd;
+	return [
+		`Ran in ${where}.`,
+		"Kept because the child process did not confirm it had exited; it may still be running.",
+		...(branch ? [`Merge with: git merge ${branch}`] : []),
+	];
 }
 
 function snapshot(task: Task): Readonly<Task> {

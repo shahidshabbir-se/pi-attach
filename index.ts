@@ -11,6 +11,9 @@ import { isGitRepo, reapWorktrees, worktreeEnvironment } from "./src/worktree.ts
 import { LedgerCache, ledgerPath, writeLedger, type LedgerTask } from "./src/ledger.ts";
 import { isKeyRelease, ListSelection } from "./src/keys.ts";
 import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
+import { PtyAttachView, type PtySessionLike } from "./src/pty-attach.ts";
+import { TerminalHandoff } from "./src/pty-handoff.ts";
+import { createPtyRuntime, type PtyRuntime } from "./src/pty-runtime.ts";
 import { replayTasks } from "./src/replay.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
 import { createAttachedTranscript } from "./src/transcript-view.ts";
@@ -91,6 +94,26 @@ export default function (pi: ExtensionAPI) {
 	let widgetRepaint: (() => void) | undefined;
 	let clock: ReturnType<typeof setInterval> | undefined;
 	let attachRepaint: (() => void) | undefined;
+	/** PTY transport, when available; absent means every Task uses RPC. */
+	let ptyRuntime: PtyRuntime | undefined;
+	/** One dependency probe per Parent session, successful or not. */
+	let ptyProbeDone = false;
+	/** The view currently owning the terminal, while a handoff is attached. */
+	let handoffView: PtyAttachView | undefined;
+	/**
+	 * One handoff at a time. Reserving it takes a hold on the child, so a Task
+	 * that settles while the user is inside its TUI is delivered when they
+	 * come back instead of having the child killed under them.
+	 */
+	const terminalHandoff = new TerminalHandoff({
+		sessionFor: (taskId) => ptyRuntime?.terminalFor(taskId),
+		hold: (taskId) => ptyRuntime?.hold(taskId) ?? (() => {}),
+		release: (taskId) => ptyRuntime?.release(taskId),
+		isRunning: (taskId) => {
+			const state = registry?.get(taskId)?.state;
+			return state === "running" || state === "queued";
+		},
+	});
 	/** Child mode: where this process publishes its own Task list for its Parent. */
 	const childLedgerFile = process.env.PI_ATTACH_LEDGER;
 	const childTaskId = process.env.PI_ATTACH_TASK_ID ?? "";
@@ -231,6 +254,7 @@ export default function (pi: ExtensionAPI) {
 		pi.appendEntry(TASK_ENTRY, {
 			id: task.id,
 			agent: task.agent,
+			name: task.name,
 			title: task.title,
 			prompt: task.prompt,
 			state: task.state,
@@ -281,6 +305,49 @@ export default function (pi: ExtensionAPI) {
 
 	// --------------------------------------------------------------- registry
 
+	/**
+	 * PTY is the default transport, but only the interactive TUI can hand over a
+	 * terminal. The optional native dependencies are probed once per Parent
+	 * session; when they or the TUI are unavailable the Task still runs over
+	 * RPC, with its transcript reconstructed from the event stream.
+	 */
+	const createLauncher = (ctx: ExtensionContext) => {
+		if (config.transport === "pty" && ctx.mode === "tui") {
+			if (!ptyRuntime && !ptyProbeDone) {
+				ptyProbeDone = true;
+				const created = createPtyRuntime({
+					parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+					projectTrust: projectTrustOf(ctx),
+					cols: process.stdout.columns ?? 120,
+					rows: process.stdout.rows ?? 40,
+				});
+				if ("error" in created) {
+					ctx.ui.notify(`${created.error} Using RPC instead.`, "warning");
+				} else {
+					ptyRuntime = created.runtime;
+				}
+			}
+			if (ptyRuntime) return ptyRuntime.launcher;
+		}
+		return createRpcLauncher({
+			parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+			onDialog: forwardDialog,
+		});
+	};
+
+	/**
+	 * The Parent has already resolved project trust for this working tree. A PTY
+	 * child cannot show that prompt on a visible terminal, so pass the decision
+	 * down instead of letting startup block on an invisible dialog.
+	 */
+	const projectTrustOf = (ctx: ExtensionContext): boolean | undefined => {
+		try {
+			return ctx.isProjectTrusted();
+		} catch {
+			return undefined;
+		}
+	};
+
 	const ensureRegistry = (ctx: ExtensionContext): TaskRegistry => {
 		lastContext = ctx;
 		if (registry) return registry;
@@ -295,10 +362,7 @@ export default function (pi: ExtensionAPI) {
 			resolveAgent,
 			sessionDir: (sessionDir = path.join(ctx.sessionManager.getSessionDir(), "subagents")),
 			cwd: ctx.cwd,
-			launcher: createRpcLauncher({
-				parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-				onDialog: forwardDialog,
-			}),
+			launcher: createLauncher(ctx),
 			onUpdate: (changed) => {
 				// A repaint is cheap; rebuilding the attached transcript is not. Only
 				// invalidate it for the Task being viewed (or an adopt, which has none).
@@ -308,7 +372,12 @@ export default function (pi: ExtensionAPI) {
 				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
 			},
 			onDelivery: deliver,
-			onTerminal: persist,
+			onTerminal: (task) => {
+				persist(task);
+				// While a handoff is attached the runtime defers the stop until the
+				// view returns, so the child is never killed under the user.
+				ptyRuntime?.release(task.id);
+			},
 			newId: () => `sa-${randomSuffix()}`,
 		});
 		return registry;
@@ -626,7 +695,165 @@ export default function (pi: ExtensionAPI) {
 		return [ctx.ui.theme.fg("dim", `${label} · ${suffix}`)];
 	};
 
-	const attach = (ctx: ExtensionContext, task: Task) => {
+	/**
+	 * Give the terminal to the real child TUI. The parent is suspended, so this
+	 * is a takeover, not a view. For a live Task, Ctrl-] hands the terminal back
+	 * while the child keeps running.
+	 *
+	 * `busy` means another handoff owns the terminal; the caller must not fall
+	 * back to the transcript view, or two views would fight over one TTY.
+	 */
+	const attachLiveTerminal = async (ctx: ExtensionContext, task: Task): Promise<"attached" | "busy" | "unavailable"> => {
+		const reserved = terminalHandoff.reserve(task.id);
+		if (reserved !== "reserved") return reserved;
+		const session = ptyRuntime!.terminalFor(task.id);
+		if (!session) {
+			terminalHandoff.finish(task.id);
+			return "unavailable";
+		}
+
+		let failure: string | undefined;
+		let reason = "error";
+		try {
+			reason = await ctx.ui.custom<string>((tui, _theme, _keybindings, done) => {
+				let finished = false;
+				const finish = (value: string) => {
+					if (finished) return;
+					finished = true;
+					done(value);
+				};
+				const view = new PtyAttachView({
+					session,
+					tui,
+					stdin: process.stdin,
+					stdout: process.stdout,
+					onDetach: (detached) => {
+						// The view is disposed in `finally`; clearing the handoff here
+						// would make that cleanup miss it and leak its subscriptions.
+						finish(detached);
+					},
+					onError: (error) => {
+						failure = error instanceof Error ? error.message : String(error);
+					},
+				});
+				handoffView = view;
+				void view.attach().catch((error: unknown) => {
+					failure = error instanceof Error ? error.message : String(error);
+					view.dispose();
+					finish("error");
+				});
+				return view;
+			});
+		} catch (error) {
+			failure = error instanceof Error ? error.message : String(error);
+		} finally {
+			handoffView?.dispose();
+			handoffView = undefined;
+			// Releases the hold, and the mirror too if the Task finished (or its
+			// child exited) while the view owned the screen.
+			terminalHandoff.finish(task.id);
+			repaint();
+		}
+
+		// A session shutdown can end the handoff; do not paint into a closed TUI.
+		if (lastContext !== ctx) return "attached";
+		const live = registry?.get(task.id);
+		const running = live?.state === "running" || live?.state === "queued";
+		if (failure) ctx.ui.notify(`Terminal handoff failed: ${failure}`, "error");
+		else if (reason === "exit" || !running) ctx.ui.notify(`${agentLabel(task.agent)} finished.`, "info");
+		else ctx.ui.notify(`Detached from ${agentLabel(task.agent)}; it keeps running.`, "info");
+		return "attached";
+	};
+
+	/**
+	 * Reopen a finished Task's session in a real Pi TUI. No Task is created and
+	 * no event is replayed: this is a fresh interactive `pi --session <file>`.
+	 * The viewer is closed before the Parent resumes, so a later `Enter` can
+	 * resume the Task through the normal launcher with one writer at a time.
+	 */
+	const attachFinishedTerminal = async (ctx: ExtensionContext, task: Task): Promise<"attached" | "busy" | "unavailable"> => {
+		if (!task.sessionFile) return "unavailable";
+		const reserved = terminalHandoff.reserveFinished(task.id);
+		if (reserved !== "reserved") return reserved;
+
+		let viewer: { session: PtySessionLike; close(): Promise<void> } | undefined;
+		let opened = false;
+		let failure: string | undefined;
+		let reason = "error";
+		try {
+			const result = await ptyRuntime!.reopen(task.id, task.sessionFile, { cwd: ctx.cwd });
+			if ("error" in result) {
+				failure = result.error;
+				if (lastContext === ctx) ctx.ui.notify(`Could not reopen the real Pi TUI: ${failure}`, "warning");
+				return "unavailable";
+			}
+			viewer = result.reopened;
+			opened = true;
+			const session = viewer.session;
+			reason = await ctx.ui.custom<string>((tui, _theme, _keybindings, done) => {
+				let finished = false;
+				const finish = (value: string) => {
+					if (finished) return;
+					finished = true;
+					done(value);
+				};
+				const view = new PtyAttachView({
+					session,
+					tui,
+					stdin: process.stdin,
+					stdout: process.stdout,
+					onDetach: (detached) => finish(detached),
+					onError: (error) => {
+						failure = error instanceof Error ? error.message : String(error);
+					},
+				});
+				handoffView = view;
+				void view.attach().catch((error: unknown) => {
+					failure = error instanceof Error ? error.message : String(error);
+					view.dispose();
+					finish("error");
+				});
+				return view;
+			});
+		} catch (error) {
+			failure = error instanceof Error ? error.message : String(error);
+		} finally {
+			handoffView?.dispose();
+			handoffView = undefined;
+			// Wait for the viewer process to exit before the Parent can take input
+			// again. Resuming while it is still alive would open the same session
+			// file twice, and the two Pi processes would append to one transcript.
+			if (viewer) await viewer.close();
+			terminalHandoff.finish(task.id);
+			repaint();
+		}
+
+		if (!opened) {
+			if (failure && lastContext === ctx) ctx.ui.notify(`Could not reopen the real Pi TUI: ${failure}`, "warning");
+			return "unavailable";
+		}
+		// A session shutdown can end the handoff; do not paint into a closed TUI.
+		if (lastContext !== ctx) return "attached";
+		if (failure) ctx.ui.notify(`Real Pi TUI failed: ${failure}`, "error");
+		else if (reason === "exit") ctx.ui.notify(`${agentLabel(task.agent)} closed.`, "info");
+		else ctx.ui.notify(`Closed the real Pi TUI for ${agentLabel(task.agent)}.`, "info");
+		return "attached";
+	};
+
+	const attachTerminal = async (ctx: ExtensionContext, task: Task): Promise<"attached" | "busy" | "unavailable"> => {
+		if (!config.handoff || !ptyRuntime || ctx.mode !== "tui") return "unavailable";
+		// The transcript view is parent-side; switching it is not a handoff.
+		if (activeTaskId) return "unavailable";
+		if (!process.stdin.isTTY || !process.stdout.isTTY) return "unavailable";
+		if (terminalHandoff.busy) return "busy";
+		const live = task.state === "running" || task.state === "queued";
+		return live ? attachLiveTerminal(ctx, task) : attachFinishedTerminal(ctx, task);
+	};
+
+	const attach = async (ctx: ExtensionContext, task: Task) => {
+		const handoff = await attachTerminal(ctx, task);
+		// A busy terminal is handled: falling through would open a second view.
+		if (handoff !== "unavailable") return;
 		if (task.transcriptMissing) { ctx.ui.notify("The transcript file is missing.", "warning"); return; }
 		if (!screenSwap?.activate()) { ctx.ui.notify("Subagent view unavailable: unsupported Pi TUI layout.", "warning"); return; }
 		if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
@@ -682,7 +909,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (!choice) return;
 			const task = tasks[labels.indexOf(choice)];
-			if (task) attach(ctx, task);
+			if (task) void attach(ctx, task);
 		},
 	});
 
@@ -856,6 +1083,12 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const dispose = () => {
+		handoffView?.dispose();
+		handoffView = undefined;
+		terminalHandoff.clear();
+		ptyRuntime?.dispose();
+		ptyRuntime = undefined;
+		ptyProbeDone = false;
 		if (clock) clearInterval(clock);
 		clock = undefined;
 		if (spinner) clearInterval(spinner);
@@ -919,7 +1152,9 @@ export default function (pi: ExtensionAPI) {
 					const target = activeTaskId;
 					if (message.trim()) {
 						const current = registry.get(target);
-						if (current && current.state !== "running" && current.state !== "queued") {
+						if (current && ptyRuntime?.reopenedFor(target)) {
+							ctx.ui.notify("Close the real Pi TUI before resuming this Subagent.", "warning");
+						} else if (current && current.state !== "running" && current.state !== "queued") {
 							const resumed = registry.resume(target, message);
 							if (resumed.ok) {
 								ctx.ui.setEditorText("");

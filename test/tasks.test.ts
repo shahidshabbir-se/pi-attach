@@ -26,8 +26,12 @@ const explore: AgentDefinition = {
 interface Launch {
 	request: LaunchRequest;
 	stopped: boolean;
+	/** Whether the launcher is deliberately keeping the child alive (an attached handoff). */
+	held: boolean;
 	messages: string[];
 	emit(event: ChildEvent): void;
+	/** Present when the harness models a PTY child that exits after settling. */
+	exit(): void;
 }
 
 function harness(
@@ -40,6 +44,14 @@ function harness(
 		limitsError?: string;
 		environment?: TaskEnvironment;
 		environmentError?: string;
+		/** Model a launcher that reports the child process exit (PTY). */
+		handleOnExit?: boolean;
+		/** Model a launcher that reports it is deliberately holding the child alive. */
+		handleHeld?: boolean;
+		/** Report the exit from inside `stop`, as a launcher might on an already-dead child. */
+		exitOnStop?: boolean;
+		/** Fail to replay an exit that happened before `onExit` subscribed. */
+		replayExit?: boolean;
 	} = {},
 ) {
 	const launches: Launch[] = [];
@@ -51,14 +63,40 @@ function harness(
 
 	const launcher: ChildLauncher = {
 		launch(request) {
-			const launch: Launch = { request, stopped: false, messages: [], emit: (event) => request.emit(event) };
+			const exitListeners = new Set<() => void>();
+			const replayExit = options.replayExit ?? true;
+			let exited = false;
+			const launch: Launch = {
+				request,
+				stopped: false,
+				held: options.handleHeld === true,
+				messages: [],
+				emit: (event) => request.emit(event),
+				exit() {
+					if (exited) return;
+					exited = true;
+					for (const listener of exitListeners) listener();
+				},
+			};
 			launches.push(launch);
-			return {
+			const handle = {
 				async steer(message: string) { launch.messages.push(message); },
 				stop() {
 					launch.stopped = true;
+					if (options.exitOnStop) launch.exit();
 				},
+				...(options.handleOnExit
+					? {
+						onExit(listener: () => void) {
+							exitListeners.add(listener);
+							if (replayExit && exited) queueMicrotask(listener);
+							return () => exitListeners.delete(listener);
+						},
+					}
+					: {}),
+				...(options.handleHeld ? { held: () => launch.held } : {}),
 			};
+			return handle;
 		},
 	};
 
@@ -465,6 +503,202 @@ test("the environment's note is part of the delivery, and it is released once", 
 	assert.match(content, /Ran in worktree pi-attach\/list-adr-abc123/);
 	assert.match(content, /Merge with: git merge pi-attach\/list-adr-abc123/);
 	assert.ok(content.indexOf("written") < content.indexOf("Ran in worktree"), "the answer comes before where it ran");
+});
+
+test("a PTY Task releases its environment only after the child process exits", () => {
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		branch: "pi-attach/list-adr-abc123",
+		describe: () => ({ cwd: "/wt/list-adr", branch: "pi-attach/list-adr-abc123" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: ["Ran in worktree pi-attach/list-adr-abc123."] };
+		},
+	};
+	const h = harness({ environment, handleOnExit: true });
+	h.registry.start("explore", "Write the docs");
+
+	h.launches[0]!.emit({ kind: "settled", answer: "written" });
+	assert.equal(h.registry.get("sa-1")?.state, "done");
+	assert.deepEqual(released, [], "the child may still be flushing its last writes");
+	assert.equal(h.deliveries.length, 0, "the Delivery carries the environment note, so it waits too");
+	assert.equal(h.terminal.length, 0, "the mirror and persistence also wait for the exit");
+
+	h.launches[0]!.exit();
+	assert.deepEqual(released, ["done"]);
+	assert.equal(h.deliveries.length, 1);
+	assert.equal(h.terminal.length, 1);
+	assert.match(h.deliveries[0]!.content, /Ran in worktree pi-attach\/list-adr-abc123/);
+
+	// A second exit signal is harmless.
+	h.launches[0]!.exit();
+	assert.deepEqual(released, ["done"]);
+	assert.equal(h.deliveries.length, 1);
+});
+
+test("stopping a PTY Task waits for the child exit before reclaiming its worktree", () => {
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		describe: () => ({ cwd: "/wt/list-adr" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: [] };
+		},
+	};
+	const h = harness({ environment, handleOnExit: true });
+	h.registry.start("explore", "Write the docs");
+
+	assert.equal(h.registry.stop("sa-1"), true);
+	assert.equal(h.registry.get("sa-1")?.state, "stopped");
+	assert.deepEqual(released, []);
+	assert.equal(h.deliveries.length, 0);
+
+	h.launches[0]!.exit();
+	assert.deepEqual(released, ["stopped"]);
+	assert.equal(h.deliveries.length, 1);
+});
+
+test("an exit that arrives during stop is not missed", () => {
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		describe: () => ({ cwd: "/wt/list-adr" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: [] };
+		},
+	};
+	// No replay: the registry must subscribe to onExit before it calls stop.
+	const h = harness({ environment, handleOnExit: true, exitOnStop: true, replayExit: false });
+	h.registry.start("explore", "Write the docs");
+
+	assert.equal(h.registry.stop("sa-1"), true);
+	assert.deepEqual(released, ["stopped"]);
+	assert.equal(h.deliveries.length, 1);
+});
+
+test("the release fallback keeps a worktree instead of removing it while the child may be alive", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		branch: "pi-attach/list-adr-abc123",
+		describe: () => ({ cwd: "/wt/list-adr", branch: "pi-attach/list-adr-abc123" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: ["Ran in worktree pi-attach/list-adr-abc123."] };
+		},
+	};
+	const h = harness({ environment, handleOnExit: true });
+	h.registry.start("explore", "Write the docs");
+	h.launches[0]!.emit({ kind: "settled", answer: "written" });
+
+	assert.equal(h.registry.get("sa-1")?.state, "done");
+	assert.deepEqual(released, []);
+
+	t.mock.timers.tick(30_000);
+	assert.deepEqual(released, [], "a timeout is not proof that the child exited");
+	assert.equal(h.deliveries.length, 1, "the Task still finishes instead of being stranded");
+	assert.equal(h.terminal.length, 1);
+	assert.match(h.deliveries[0]!.content, /Ran in worktree pi-attach\/list-adr-abc123 \(\/wt\/list-adr\)/);
+	assert.match(h.deliveries[0]!.content, /Kept because the child process did not confirm it had exited/);
+	assert.match(h.deliveries[0]!.content, /Merge with: git merge pi-attach\/list-adr-abc123/);
+
+	// A late exit cannot reclaim a worktree the Delivery already said was kept.
+	h.launches[0]!.exit();
+	assert.deepEqual(released, []);
+	assert.equal(h.deliveries.length, 1);
+});
+
+test("the release fallback waits while a handoff holds the child alive", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		branch: "pi-attach/list-adr-abc123",
+		describe: () => ({ cwd: "/wt/list-adr", branch: "pi-attach/list-adr-abc123" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: ["Ran in worktree pi-attach/list-adr-abc123."] };
+		},
+	};
+	const h = harness({ environment, handleOnExit: true, handleHeld: true });
+	h.registry.start("explore", "Write the docs");
+	h.launches[0]!.emit({ kind: "settled", answer: "written" });
+
+	// The Task settles while an attached view owns the child's terminal. The
+	// child is alive on purpose, not lost, so no worktree is retained or removed.
+	assert.equal(h.registry.get("sa-1")?.state, "done");
+	t.mock.timers.tick(30_000);
+	assert.deepEqual(released, []);
+	assert.equal(h.deliveries.length, 0, "the Delivery waits for the handoff to return");
+	t.mock.timers.tick(30_000);
+	assert.deepEqual(released, []);
+	assert.equal(h.deliveries.length, 0, "a held child never trips the fallback");
+
+	// Detaching stops the child; the exit finally completes the settlement.
+	h.launches[0]!.held = false;
+	h.launches[0]!.exit();
+	assert.deepEqual(released, ["done"]);
+	assert.equal(h.deliveries.length, 1);
+	assert.doesNotMatch(h.deliveries[0]!.content, /Kept because/);
+});
+
+test("a hold that ends without an exit still trips the release fallback", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		branch: "pi-attach/list-adr-abc123",
+		describe: () => ({ cwd: "/wt/list-adr", branch: "pi-attach/list-adr-abc123" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: [] };
+		},
+	};
+	const h = harness({ environment, handleOnExit: true, handleHeld: true });
+	h.registry.start("explore", "Write the docs");
+	h.launches[0]!.emit({ kind: "settled", answer: "written" });
+
+	t.mock.timers.tick(30_000);
+	assert.deepEqual(released, []);
+	h.launches[0]!.held = false;
+	t.mock.timers.tick(30_000);
+	assert.deepEqual(released, [], "a timeout is not proof that the child exited");
+	assert.equal(h.deliveries.length, 1);
+	assert.match(h.deliveries[0]!.content, /Kept because the child process did not confirm it had exited/);
+});
+
+test("a stopped PTY Task whose exit never arrives also keeps its worktree", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const released: string[] = [];
+	const environment: TaskEnvironment = {
+		kind: "worktree",
+		cwd: "/wt/list-adr",
+		branch: "pi-attach/list-adr-abc123",
+		describe: () => ({ cwd: "/wt/list-adr", branch: "pi-attach/list-adr-abc123" }),
+		release: (outcome) => {
+			released.push(outcome);
+			return { note: [] };
+		},
+	};
+	const h = harness({ environment, handleOnExit: true });
+	h.registry.start("explore", "Write the docs");
+	h.registry.stop("sa-1");
+
+	t.mock.timers.tick(30_000);
+	assert.deepEqual(released, []);
+	assert.equal(h.deliveries.length, 1);
+	assert.equal(h.deliveries[0]!.state, "stopped");
+	assert.match(h.deliveries[0]!.content, /Kept because the child process did not confirm it had exited/);
 });
 
 test("an environment that cannot be created fails the Task before any child starts", () => {

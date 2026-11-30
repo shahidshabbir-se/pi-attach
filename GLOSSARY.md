@@ -17,8 +17,16 @@ The Pi session that called `task`. There is only ever one Parent per Task.
 _Avoid_: main, orchestrator, host
 
 **Attach**:
-Viewing a **Subagent**'s transcript from the **Agent List**. Select **main** in the list to return to the **Parent**. Attaching never stops the Subagent. A running Subagent can receive an instruction from its view.
+Viewing a **Subagent** from the **Agent List**. Under the default **Transport** this hands the terminal to the child's own Pi TUI; when PTY is unavailable it shows the reconstructed **Subagent view**. Select **main** in the list to return to the **Parent**. Attaching never stops the Subagent. A running Subagent can receive an instruction from its view.
 _Avoid_: focus, switch to, open, drill in
+
+**Transport**:
+How a **Subagent** runs. `pty` is the default: a real interactive `pi` on a pseudo-terminal, so its own TUI can be attached to. `rpc` is the headless fallback whose events are reconstructed in Pi; it needs no optional native package.
+_Avoid_: mode, backend, driver
+
+**Handoff**:
+Giving the Parent's terminal to a running PTY **Subagent**'s own TUI, and taking it back with `Ctrl-]`. Distinct from the reconstructed **Subagent view** used when PTY is unavailable.
+_Avoid_: takeover, switch, suspend
 
 **Handle**:
 The name the Parent receives when a **Task** starts, used to correlate the later **Delivery** with the call that caused it.
@@ -41,7 +49,7 @@ The short phrase describing what a running **Subagent** is doing right now, such
 _Avoid_: status text, progress, spinner label
 
 **Subagent view**:
-The conversation shown while **Attached**: the delegated prompt labelled "From main", the **Subagent**'s Markdown, its tool cards, and its own usage. It replaces the **Parent**'s conversation in place, keeping the editor and the **Agent List**.
+The conversation shown while **Attached** when PTY is unavailable or `handoff` is false: the delegated prompt labelled "From main", the **Subagent**'s Markdown, its tool cards, and its own usage, reconstructed from the child's event stream. Under the default **Transport**, Attach hands over the child's own TUI instead.
 _Avoid_: overlay, popup, panel
 
 **Model role**:

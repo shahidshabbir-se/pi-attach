@@ -27,6 +27,8 @@ A finished Task keeps its row only while you are viewing it; otherwise it leaves
 
 Selecting a Task replaces the visible conversation, keeping the editor, both widget rows, and the footer.
 
+With the default PTY transport, selecting a live Task hands the terminal to the child's own Pi TUI; `Ctrl-]` returns to the Parent while the child keeps running. If PTY is unavailable, `handoff` is false, or the terminal cannot be handed over, Attach shows the reconstructed transcript described below instead.
+
 ```
 ◇ Explore · List ADR files in docs                          (Parent transcript)
 ✓ Explore · List ADR files in docs — completed · ctrl+o · /agents to view
@@ -51,6 +53,7 @@ $ ls src                      (native tool card, ctrl+o to expand)
 - A Worktree Task prints its branch under the header, so the view says which checkout it is.
 - Selecting **main**, or pressing Esc in the view, returns to the Parent without stopping anything. Esc in the Agent List only leaves the list.
 - The hint above the editor is the only navigation chrome in this view.
+- A finished Task in PTY mode opens its saved session in a fresh `pi --session <file>` TUI. That viewer is closed before the Parent resumes, and the Task can then be resumed normally.
 
 ## Parent transcript
 
@@ -100,6 +103,10 @@ Hit-testing is unit-tested against the rendered layout. Delivery of mouse events
 | `worktree.cleanup` | `when-clean` | `when-clean` keeps a worktree that has changes, `always` commits leftovers and reclaims it, `never` keeps everything |
 | `worktree.dir` | `~/.pi/agent/worktrees` | Where checkouts are created; `~` is expanded, and any path works |
 | `nesting.maxDepth` | `1` | How deep Subagents may delegate; `1` means they cannot |
+| `transport` | `pty` | `pty` runs a real interactive child; `rpc` reconstructs its events in Pi |
+| `handoff` | `true` | With `transport: "pty"`, `Enter` hands the terminal to the child |
+
+`transport: "pty"` needs the optional `node-pty`, `@xterm/headless` and `@xterm/addon-serialize` packages. When they are missing, or Pi is not in its interactive TUI, Tasks run over RPC and their transcript is reconstructed from the event stream. `transport: "rpc"` forces that path; `handoff: false` keeps the PTY child but uses the reconstructed view for Attach.
 
 ## Worktrees, orphans, and what you will see
 
@@ -131,7 +138,7 @@ Subagents
   General · Summarize the docs folder · done · 12s · 2.1k tok
 ```
 
-Enter Attaches to that transcript; Esc closes. This is the only way back to a finished Task once its row has left the Agent List, and it matches Claude's `/tasks` route.
+Enter Attaches to that transcript; under PTY it hands over the terminal instead. Esc closes. This is the only way back to a finished Task once its row has left the Agent List, and it matches Claude's `/tasks` route.
 
 ## Keys
 
@@ -145,6 +152,7 @@ Enter Attaches to that transcript; Esc closes. This is the only way back to a fi
 | `Enter` | Subagent view | Steer, queue (per `messageMode`), or resume a finished Subagent with that text |
 | `↓` | Subagent view | Focus the Agent List |
 | `Esc` | Subagent view | Return to the Parent without stopping anything |
+| `Ctrl-]` | PTY handoff | Return to the Parent; a live child keeps running, a finished viewer closes |
 | `ctrl+o` | everywhere | Expand tool output, prompts, and results |
 | configured key (`ctrl+shift+a`) | anywhere | Focus the list directly |
 
@@ -153,6 +161,7 @@ Terminals using the Kitty keyboard protocol send a release event for every press
 ## Known limits
 
 - The view swap depends on Pi's internal layout; it refuses to draw and warns when the layout is unrecognised.
+- PTY handoff only exists in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
 - The footer always describes the Parent session.
 - A resumed Subagent keeps the prompt it started with: `--append-system-prompt` is not applied twice, so edits to the agent file affect new Tasks only (ADR 0008).
 - Widths below ~60 columns are tested for truncation but are cramped by design.

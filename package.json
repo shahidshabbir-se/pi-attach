@@ -1,7 +1,7 @@
 {
   "name": "pi-attach",
-  "version": "0.2.4",
-  "description": "Subagents for Pi you can attach to \u2014 live transcripts, steering and resume, drawn by Pi's own TUI.",
+  "version": "0.3.0",
+  "description": "Subagents for Pi you can attach to — live transcripts, steering and resume, drawn by Pi's own TUI.",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -62,5 +62,10 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "optionalDependencies": {
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "^1.1.0"
   }
 }

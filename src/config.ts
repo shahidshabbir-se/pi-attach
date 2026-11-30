@@ -52,6 +52,14 @@ export interface SubagentsConfig {
 	worktree: WorktreeConfig;
 	/** How deep Subagents may delegate. 1 means they cannot. */
 	nesting: { maxDepth: number };
+	/**
+	 * How a Subagent runs. `pty` is the default: a real interactive child on a
+	 * pseudo-terminal, so its own TUI can be attached to. `rpc` is the headless
+	 * fallback whose events are reconstructed in Pi, and needs no native module.
+	 */
+	transport: "rpc" | "pty";
+	/** When transport is `pty`, Enter on a running Subagent hands it the terminal. */
+	handoff: boolean;
 }
 
 export interface WorktreeConfig {
@@ -78,6 +86,8 @@ export const DEFAULT_CONFIG: SubagentsConfig = {
 	agentLimits: {},
 	worktree: { enabled: true, cleanup: "when-clean" },
 	nesting: { maxDepth: 1 },
+	transport: "pty",
+	handoff: true,
 };
 
 function readStringMap(value: unknown): Record<string, string> {
@@ -210,6 +220,8 @@ export function loadConfig(extensionDir: string, env: NodeJS.ProcessEnv = proces
 		nesting: {
 			maxDepth: Math.max(1, positiveInteger((raw.nesting as Record<string, unknown> | undefined)?.maxDepth, DEFAULT_CONFIG.nesting.maxDepth)),
 		},
+		transport: raw.transport === "rpc" ? "rpc" : DEFAULT_CONFIG.transport,
+		handoff: raw.handoff !== false,
 		maxTokensPerTask:
 			typeof (raw.budget as Record<string, unknown> | undefined)?.maxTokensPerTask === "number"
 				? Math.max(1_000, Math.floor((raw.budget as Record<string, number>).maxTokensPerTask))

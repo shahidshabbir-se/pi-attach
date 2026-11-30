@@ -36,6 +36,22 @@ test("user config beats the package config, and PI_ATTACH_CONFIG beats both", ()
 	}
 });
 
+test("PTY is the default transport, with RPC as an explicit fallback", () => {
+	assert.equal(DEFAULT_CONFIG.transport, "pty");
+	assert.equal(DEFAULT_CONFIG.handoff, true);
+	const dir = mkdtempSync(join(tmpdir(), "pi-attach-config-"));
+	try {
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ transport: "rpc", handoff: false }));
+		const config = loadConfig(dir, { HOME: dir });
+		assert.equal(config.transport, "rpc");
+		assert.equal(config.handoff, false);
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ transport: "something-else" }));
+		assert.equal(loadConfig(dir, { HOME: dir }).transport, "pty", "an unknown transport keeps the default");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("animation defaults to a single static frame", () => {
 	assert.deepEqual(DEFAULT_CONFIG.animation, { frames: ["●"], intervalMs: 1000 });
 });

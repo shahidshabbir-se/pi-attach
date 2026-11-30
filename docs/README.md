@@ -28,6 +28,7 @@ Start with the behaviour, then the decisions behind it.
 10. [0010](./adr/0010-worktrees-are-opt-in-and-own-their-lifecycle.md) — worktrees are opt-in and own their lifecycle
 11. [0011](./adr/0011-per-agent-limits-are-declared-in-the-agent-file.md) — per-agent limits are declared in the agent file
 12. [0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md) — nesting: a depth limit, a visible tree, and a wait
+13. [0013](./adr/0013-pty-is-the-default-transport.md) — PTY is the default transport, with an RPC fallback
 
 ## Deliberately not built
 

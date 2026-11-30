@@ -11,6 +11,8 @@ export interface ReplaySource {
 interface HandleRecord {
 	handle: string;
 	agent: string;
+	/** The custom name the Parent gave the Task, when it recorded one. */
+	name?: string;
 	title: string;
 	createdAt: number;
 	sessionFile?: string;
@@ -42,10 +44,11 @@ export function replayTasks(source: ReplaySource): Task[] {
 			const agent = typeof details.agent === "string" ? details.agent : "subagent";
 			const title = typeof details.title === "string" ? details.title : taskTitle(agent);
 			const prompt = typeof details.prompt === "string" ? details.prompt : title;
-			const name = typeof details.name === "string" ? details.name : title;
+			const name = typeof details.name === "string" ? details.name : undefined;
 			handles.set(handle, {
 				handle,
 				agent,
+				name,
 				title,
 				createdAt: typeof message.timestamp === "number" ? message.timestamp : 0,
 				sessionFile: typeof details.sessionFile === "string" ? details.sessionFile : undefined,
@@ -54,7 +57,7 @@ export function replayTasks(source: ReplaySource): Task[] {
 				snapshots.set(handle, {
 					id: handle,
 					agent,
-					name,
+					name: name ?? title,
 					title,
 					prompt,
 					state: "running",
@@ -76,6 +79,9 @@ export function replayTasks(source: ReplaySource): Task[] {
 		const known = handles.get(snapshot.id);
 		if (known?.sessionFile && !snapshot.sessionFile) snapshot.sessionFile = known.sessionFile;
 		if (!snapshot.prompt) snapshot.prompt = known?.title ?? snapshot.title;
+		// Entries written before names were persisted have no name of their own,
+		// so recover it from the `task` tool result that started the Task.
+		if (!snapshot.name) snapshot.name = known?.name ?? known?.title ?? snapshot.title;
 
 		if (snapshot.state === "running" || snapshot.state === "queued") {
 			// The Parent shut down while this Task was live: nothing is running now.
@@ -108,7 +114,9 @@ function asSnapshot(data: Record<string, unknown>): Task | undefined {
 	const task: Task = {
 		id,
 		agent,
-		name: typeof data.name === "string" ? data.name : title,
+		// An older entry has no name; leave it empty so replay can fall back to
+		// the name recorded on the originating `task` tool result.
+		name: typeof data.name === "string" ? data.name : "",
 		title,
 		prompt: typeof data.prompt === "string" ? data.prompt : "",
 		state: terminal,
