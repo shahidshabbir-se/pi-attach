@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.3] - 2026-11-30
+
+**Known issue:** While Pi's native `/resume` picker is open with Subagents active, the Agent List may intercept navigation keys. Use the picker search to select a session; avoid Esc in an attached child until this is fixed.
 
 - **Native `/resume` tree.** Every Subagent session is now written into the Parent's Pi session directory with a `parentSession` link, so `/resume` shows the Parent and its Subagents as one thread. Nested Tasks appear under the child that spawned them, on both PTY and RPC transports.
 - Session ownership is recorded per Task. A resume continues a file in place only when the Task marker, Parent link and location all match; the Parent/sibling files, another Task's session, and same-Parent files without a marker are refused or copied with a new id. Sources are never rewritten, so a live writer cannot lose an append to a header rename.

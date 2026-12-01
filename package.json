@@ -1,6 +1,6 @@
 {
   "name": "pi-attach",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Subagents for Pi you can attach to — live transcripts, steering and resume, drawn by Pi's own TUI.",
   "keywords": [
     "pi-package",
