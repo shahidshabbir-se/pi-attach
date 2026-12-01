@@ -1,6 +1,6 @@
 {
   "name": "pi-attach",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Subagents for Pi you can attach to — live transcripts, steering and resume, drawn by Pi's own TUI.",
   "keywords": [
     "pi-package",
@@ -46,6 +46,7 @@
   "scripts": {
     "test": "node --test 'test/*.test.ts'",
     "test:tui": "python3 test/tui-probe.py",
+    "test:tui-input": "python3 test/tui-input-probe.py",
     "check": "bun build index.ts --target node --packages external --outfile /tmp/pi-attach-build.js",
     "typecheck": "tsc -p tsconfig.json"
   },

@@ -123,9 +123,29 @@ export function createScreenSwap(tui: TUI, selector: Component, transcript: Comp
 		}
 	};
 	return {
+		/**
+		 * Whether the ordinary editor owns the keyboard. A selector or dialog
+		 * mounted in the editor slot is also a child of that container, but it is
+		 * not the editor: `/resume`, `/model` and extension dialogs must keep
+		 * Up/Down, Enter and Esc instead of moving the Agent List beneath them.
+		 * A focused editor with its autocomplete open also owns the viewport.
+		 */
 		editorFocused(): boolean {
-			const focused = (tui as unknown as { getFocusedComponent(): Component }).getFocusedComponent();
-			return (editor as Container).children.includes(focused);
+			const focused = (tui as unknown as { getFocusedComponent(): Component | null }).getFocusedComponent();
+			if (!focused || !(editor as Container).children.includes(focused)) return false;
+			return (focused as Component & { capturesViewportInput?: boolean }).capturesViewportInput !== true;
+		},
+		/**
+		 * Whether some component other than the editor or `owned` has focus.
+		 * A native picker or another extension's modal must keep every key;
+		 * the Agent List and the inline child shortcut must not act beneath it.
+		 * `owned` is normally the composited child, which is not in the editor
+		 * slot but is still the view the Parent is driving.
+		 */
+		foreignFocus(owned?: Component): boolean {
+			const focused = (tui as unknown as { getFocusedComponent(): Component | null }).getFocusedComponent();
+			if (!focused || focused === owned) return false;
+			return !this.editorFocused();
 		},
 		activate(): boolean {
 			return this.activateWith(transcript);

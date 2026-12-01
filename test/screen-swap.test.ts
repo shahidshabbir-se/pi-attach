@@ -9,13 +9,46 @@ function fixture() {
   const doc = container([container(), container(), chat]);
   const selector = component();
   const editor = component();
+  const editorContainer = container([editor]);
+  let focused: any = editor;
   const pending = container();
   const status = container();
   const footer = container();
   footer.render = () => ["parent footer"];
-  const tui: any = { children: [doc, pending, status, container(), container([editor]), container([selector]), footer], requestRender() {}, getFocusedComponent: () => editor };
-  return {tui, doc, chat, pending, status, footer, selector};
+  const tui: any = { children: [doc, pending, status, container(), editorContainer, container([selector]), footer], requestRender() {}, getFocusedComponent: () => focused };
+  return {tui, doc, chat, pending, status, footer, selector, editor, editorContainer, focus(component: any) { focused = component; }};
 }
+
+test("a selector mounted in the editor slot is not editor focus", () => {
+  const f = fixture();
+  const swap = createScreenSwap(f.tui, f.selector, component())!;
+  assert.equal(swap.editorFocused(), true, "the normal editor owns the keyboard");
+
+  // Pi mounts /resume, /model and extension dialogs inside the editor slot and
+  // focuses the dialog. The Agent List must not intercept their keys.
+  const nativePicker = { ...component(), capturesViewportInput: true };
+  f.editorContainer.children[0] = nativePicker;
+  f.focus(nativePicker);
+  assert.equal(swap.editorFocused(), false, "a native picker in the editor slot owns the keyboard");
+  assert.equal(swap.foreignFocus(), true, "the native picker is foreign focus, so no Agent List key may run");
+
+  // The composited child is not in the editor slot, but the Parent is driving it.
+  const child = component();
+  f.focus(child);
+  assert.equal(swap.foreignFocus(child), false, "the owned child view is not foreign focus");
+  assert.equal(swap.foreignFocus(), true, "the picker is foreign focus while it owns the screen");
+
+  // An editor's own autocomplete captures viewport keys too.
+  f.editorContainer.children[0] = f.editor;
+  (f.editor as any).capturesViewportInput = true;
+  f.focus(f.editor);
+  assert.equal(swap.editorFocused(), false, "editor autocomplete owns Up and Down");
+  (f.editor as any).capturesViewportInput = false;
+  assert.equal(swap.editorFocused(), true, "the editor owns the keyboard again once autocomplete closes");
+  assert.equal(swap.foreignFocus(), false, "the ordinary editor is not foreign focus");
+  f.focus(null);
+  assert.equal(swap.foreignFocus(), false, "no focus does not block the Agent List");
+});
 
 test("switches the chat without replacing the editor, and restores the original", () => {
   const f = fixture(); const child = component(); const swap = createScreenSwap(f.tui, f.selector, child)!;

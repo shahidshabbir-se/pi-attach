@@ -867,6 +867,11 @@ export default function (pi: ExtensionAPI) {
 								navMode = true;
 								repaint();
 							},
+							// Only shadow the child's arrows while the list really owns them.
+							// A child picker, editor or autocomplete owns Up/Down when the
+							// list is blurred; stealing them there made the Parent list move
+							// behind /agents, /resume and every other child menu.
+							navigationActive: () => navMode,
 							onExit: (exit: CompositeExitReason) => finish(exit),
 							onError: (error) => {
 								failure = error instanceof Error ? error.message : String(error);
@@ -1384,6 +1389,11 @@ export default function (pi: ExtensionAPI) {
 			// The picker and a forwarded child guardrail own all input. In
 			// particular, Esc must cancel the dialog, not stop the child behind it.
 			if (pickerOpen || dialogDepth > 0) return undefined;
+			// A native picker or another extension's modal owns every key, even when
+			// the Agent List was focused or an inline child is still on screen.
+			// Without this, /resume's arrows moved the list and Esc stopped the child
+			// behind the picker.
+			if (screenSwap?.foreignFocus(compositeView)) return undefined;
 			// An inline child view normally has focus: every key except Esc and its
 			// own detach key belongs to the child. Esc blurs the Agent List first; a
 			// second Esc stops a live child. Only the detach key's child-side
@@ -1391,7 +1401,7 @@ export default function (pi: ExtensionAPI) {
 			if (compositeView && !navMode) {
 				if (isCompositeEscape(data, navMode)) {
 					const task = compositeTaskId ? registry?.get(compositeTaskId) : undefined;
-					const action = focusedChildEscapeAction(task?.state, compositeView.hasDismissibleOverlay());
+					const action = focusedChildEscapeAction(task?.state, compositeView.hasDismissibleOverlay(), compositeView.hasExplicitDialog());
 					if (action === "forward") return undefined;
 					if (action === "stop" && task) {
 						registry?.stop(task.id);

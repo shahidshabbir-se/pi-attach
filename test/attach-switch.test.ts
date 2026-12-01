@@ -78,6 +78,8 @@ test("Esc stops a focused live child, but a child dialog keeps the key", () => {
 	assert.equal(focusedChildEscapeAction("running", true), "forward", "esc to cancel/interrupt belongs to the child");
 	assert.equal(focusedChildEscapeAction("done", false), "close");
 	assert.equal(focusedChildEscapeAction(undefined, false), "close");
+	assert.equal(focusedChildEscapeAction("done", true, true), "forward", "a picker in a finished viewer dismisses before the viewer closes");
+	assert.equal(focusedChildEscapeAction("done", true, false), "close", "idle startup help does not pin a finished viewer open");
 });
 
 test("only a live Task keeps the inline view open", () => {

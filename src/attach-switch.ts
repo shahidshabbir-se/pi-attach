@@ -39,7 +39,12 @@ export function isFinishedTaskState(state: string): boolean {
 export function focusedChildEscapeAction(
 	state: string | undefined,
 	dismissibleOverlay: boolean,
+	explicitDialog = false,
 ): "stop" | "close" | "forward" {
+	// A real dialog or picker owns the key in any view, including a finished
+	// viewer reopened on a session. `esc to interrupt` only belongs to a live
+	// turn; a finished viewer's startup help must not pin Escape forever.
+	if (explicitDialog) return "forward";
 	if (state === "running" || state === "queued") return dismissibleOverlay ? "forward" : "stop";
 	return "close";
 }

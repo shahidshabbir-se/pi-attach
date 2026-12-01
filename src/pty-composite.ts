@@ -62,6 +62,12 @@ export interface PtyCompositeViewOptions {
 	rows?: (width: number) => number;
 	/** Up/Down move through the Agent List instead of reaching the child. */
 	onNavigate?: (direction: -1 | 1) => void;
+	/**
+	 * Whether the Agent List currently owns the arrows. While the child owns
+	 * focus this must return false: a child picker, its editor and its
+	 * autocomplete all need Up/Down, and the Parent list must not shadow them.
+	 */
+	navigationActive?: () => boolean;
 	onExit(reason: CompositeExitReason): void;
 	onError?(error: unknown): void;
 	/**
@@ -136,20 +142,110 @@ const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 /** `esc`/`escape` followed by the action Pi dialogs advertise to dismiss them. */
 const DISMISS_PROMPT_RE =
 	/\besc(?:ape)?\b[^\n]{0,32}\b(?:cancel|close|back|dismiss|interrupt|stop|abort|skip|exit)\b/i;
+/** The same hint without `interrupt`: a running turn may advertise that, but an idle viewer's startup help also does. */
+const EXPLICIT_DISMISS_RE =
+	/\besc(?:ape)?\b[^\n]{0,32}\b(?:cancel|close|back|dismiss|stop|abort|skip|exit)\b/i;
+/**
+ * Pi's native session picker does not print an "esc to cancel" hint. Its
+ * header is stable, and its search/filter hints are distinctive enough that
+ * matching them cannot be confused with an ordinary transcript line. Without
+ * this, Escape closes the picker in the child and also stops the Task. Both
+ * are anchored at the start of a line because that is how a picker draws them,
+ * while a transcript mentions them mid-sentence.
+ */
+const SESSION_PICKER_TITLE_RE = /^\s*(?:Resume|Fork) Session\b/;
+/**
+ * The native picker's list is padded, so its filter hints are not in the last
+ * rows; they identify the same picker when its title is clipped. The
+ * keybindings can be customised, so the stable words are the ones matched.
+ */
+const SESSION_PICKER_HINT_RE =
+	/^\s*(?:\S+\s+)?sort\b[^\n]*\bnamed\b[^\n]*\bdelete\b|^\s*(?:\S+\s+)?path \((?:on|off)\)/i;
+
+/** Pi's horizontal rules, which delimit the editor slot in every TUI mode. */
+const RULE_CHAR_RE = /[─━]/g;
+/** Shortest run of rule characters still treated as a rule (very narrow terminals). */
+const MIN_RULE_CHARS = 6;
+/**
+ * How much non-rule text a rule row may carry. Pi embeds a status in the editor's
+ * top border (`── esc to interrupt ─────`, `↑ 12 more`), so a rule is not always
+ * blank; a transcript line is prose and never matches.
+ */
+const MAX_RULE_STATUS = 60;
+/** Rows from the bottom that are still considered when a screen shows no rule. */
+const TAIL_ROWS = 8;
+
+/** Plain text of each child row, without the child's own escape sequences. */
+function plainLines(lines: readonly string[]): string[] {
+	return lines.map((line) => line.replace(ANSI_RE, ""));
+}
 
 /**
- * Whether a child screen currently shows a key hint that means Escape belongs
- * to a dialog. A composite view answers terminal queries itself, so it must not
+ * Whether a row is one of Pi's horizontal rules. Pi draws the editor between a
+ * rule above and a rule below, and every dialog it mounts in the editor slot is
+ * drawn the same way, so an open modal always sits inside the bottom-most
+ * rule-delimited block of the child's screen.
+ */
+function isRuleRow(line: string): boolean {
+	if (line.replace(/[^─━]/g, "").length < MIN_RULE_CHARS) return false;
+	return line.replace(RULE_CHAR_RE, "").trim().length <= MAX_RULE_STATUS;
+}
+
+/**
+ * The rows that are allowed to speak for the child's keyboard: the editor slot
+ * (the bottom-most rule-delimited block, where Pi mounts dialogs, pickers and
+ * autocomplete) plus the last few rows. Everything above it is transcript,
+ * which may *mention* Escape without owning it, so it must never be read as an
+ * open modal.
+ *
+ * A fixed eight-row tail is not enough: the child's own Agent List, footer and
+ * a padded picker push a dialog's hint well above the bottom of its screen.
+ */
+function hintRows(plain: readonly string[]): string[] {
+	const rules: number[] = [];
+	plain.forEach((line, index) => {
+		if (isRuleRow(line)) rules.push(index);
+	});
+	const tail = plain.slice(-TAIL_ROWS);
+	if (rules.length < 2) return tail;
+	const top = rules[rules.length - 2]!;
+	const bottom = rules[rules.length - 1]!;
+	return [...plain.slice(top, bottom + 1), ...tail];
+}
+
+/** Whether the child's keyboard-owning rows advertise `hint` or a picker header. */
+function screenShowsHint(plain: readonly string[], hint: RegExp): boolean {
+	return hintRows(plain).some(
+		(line) => hint.test(line) || SESSION_PICKER_TITLE_RE.test(line) || SESSION_PICKER_HINT_RE.test(line),
+	);
+}
+
+/**
+ * Whether a child screen currently shows a dialog or picker that owns the
+ * keyboard. A composite view answers terminal queries itself, so it must not
  * turn the child's own "esc to cancel" into a request to stop the Task.
  *
- * This is deliberately heuristic: Pi draws dialog hints near the bottom, and a
- * normal transcript line that merely mentions Escape is not a reason to keep
- * the stop key from working. A false positive only makes Esc go to the child;
- * the Agent List's `x` remains available for an explicit stop.
+ * This is deliberately heuristic: Pi draws dialogs and their key hints in the
+ * editor slot, so only that block plus the tail is read, and a normal
+ * transcript line that merely mentions Escape is not a reason to keep the stop
+ * key from working. A false positive only makes Esc go to the child; the Agent
+ * List's `x` remains available for an explicit stop. The native session picker
+ * has no Escape hint at all, so its title and filter hints identify it instead;
+ * otherwise Escape would close the picker and stop the Task behind it at the
+ * same time.
  */
 export function screenHasDismissPrompt(lines: readonly string[]): boolean {
-	const tail = lines.slice(-8);
-	return tail.some((line) => DISMISS_PROMPT_RE.test(line.replace(ANSI_RE, "")));
+	return screenShowsHint(plainLines(lines), DISMISS_PROMPT_RE);
+}
+
+/**
+ * A dialog that is certainly open, not a running turn's `esc to interrupt`
+ * hint. A finished viewer forwards Escape only for this narrower set: its own
+ * startup help leaves the words "escape interrupt" on screen even when idle,
+ * and treating that as a dialog would make the viewer impossible to close.
+ */
+export function screenHasExplicitDialog(lines: readonly string[]): boolean {
+	return screenShowsHint(plainLines(lines), EXPLICIT_DISMISS_RE);
 }
 
 export interface TerminalQueryContext {
@@ -236,6 +332,7 @@ export class PtyCompositeView implements Component {
 	private readonly tui: CompositeTuiLike;
 	private readonly rows: ((width: number) => number) | undefined;
 	private readonly onNavigate: ((direction: -1 | 1) => void) | undefined;
+	private readonly navigationActive: (() => boolean) | undefined;
 	private readonly onExit: (reason: CompositeExitReason) => void;
 	private readonly onError: ((error: unknown) => void) | undefined;
 	private readonly escapeFlushMs: number;
@@ -260,6 +357,7 @@ export class PtyCompositeView implements Component {
 		this.tui = options.tui;
 		this.rows = options.rows;
 		this.onNavigate = options.onNavigate;
+		this.navigationActive = options.navigationActive;
 		this.onExit = options.onExit;
 		this.onError = options.onError;
 		this.escapeFlushMs = Math.max(0, options.escapeFlushMs ?? 30);
@@ -308,7 +406,7 @@ export class PtyCompositeView implements Component {
 
 	handleInput(data: string): void {
 		if (this.disposed || this.finished || !data) return;
-		if (this.onNavigate) {
+		if (this.onNavigate && (this.navigationActive?.() ?? true)) {
 			if (isKeyRelease(data)) {
 				// The Parent owns the arrows; do not leak their release half to the child.
 				if (/^\x1b\[[0-9;]*:3[ABCD]$/.test(data)) return;
@@ -401,6 +499,11 @@ export class PtyCompositeView implements Component {
 	 */
 	hasDismissibleOverlay(): boolean {
 		return screenHasDismissPrompt(this.lastFrame?.lines ?? []);
+	}
+
+	/** Whether a real dialog is open, excluding a running turn's interrupt hint. */
+	hasExplicitDialog(): boolean {
+		return screenHasExplicitDialog(this.lastFrame?.lines ?? []);
 	}
 
 	scrollToBottom(): void {

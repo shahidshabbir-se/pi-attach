@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { CURSOR_MARKER, ScrollView, VStack } from "@earendil-works/pi-tui";
 import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 
+import { focusedChildEscapeAction } from "../src/attach-switch.ts";
 import { PtySession, type PtyExit, type PtyProcessLike, type PtySessionLike } from "../src/pty-attach.ts";
 import {
 	answerTerminalQueries,
@@ -12,6 +13,7 @@ import {
 	isAnswerableTerminalQuery,
 	PtyCompositeView,
 	screenHasDismissPrompt,
+	screenHasExplicitDialog,
 } from "../src/pty-composite.ts";
 import { createXtermScreen, type PtyMirrorState, type ScreenFrame, type TerminalSize } from "../src/pty-mirror.ts";
 import { createScreenSwap } from "../src/screen-swap.ts";
@@ -139,7 +141,11 @@ class FakeSession implements PtySessionLike {
 function view(
 	session = new FakeSession(),
 	tui = new FakeTui(),
-	options: { rows?: () => number; onNavigate?: (direction: -1 | 1) => void } = {},
+	options: {
+		rows?: () => number;
+		onNavigate?: (direction: -1 | 1) => void;
+		navigationActive?: () => boolean;
+	} = {},
 ) {
 	const exits: string[] = [];
 	const errors: unknown[] = [];
@@ -148,6 +154,7 @@ function view(
 		tui,
 		rows: options.rows ?? (() => 24),
 		onNavigate: options.onNavigate,
+		navigationActive: options.navigationActive,
 		onExit: (reason) => exits.push(reason),
 		onError: (error) => errors.push(error),
 	});
@@ -263,6 +270,33 @@ test("Up and Down move the Parent selection instead of reaching the child", () =
 	f.component.dispose();
 });
 
+test("Up and Down reach a focused child picker when the Parent list does not own them", () => {
+	// Reproduces the attached-child bug: typing /agents or /resume blurs the
+	// Parent list, then Down moved the Parent list behind the child's picker.
+	const navigations: number[] = [];
+	let listFocused = false;
+	const f = view(undefined, undefined, {
+		onNavigate: (direction) => {
+			navigations.push(direction);
+			listFocused = true;
+		},
+		navigationActive: () => listFocused,
+	});
+	f.component.render(80);
+
+	f.component.handleInput("\x1b[A");
+	f.component.handleInput("\x1b[B");
+	assert.deepEqual(navigations, [], "the Parent list is blurred");
+	assert.deepEqual(f.session.writes, ["\x1b[A", "\x1b[B"], "the child picker owns both arrows");
+
+	// Focusing the list gives it the arrows back, matching Claude navigation.
+	listFocused = true;
+	f.component.handleInput("\x1b[B");
+	assert.deepEqual(navigations, [1]);
+	assert.deepEqual(f.session.writes, ["\x1b[A", "\x1b[B"], "the child does not receive a list-owned arrow");
+	f.component.dispose();
+});
+
 test("F4 scrolls the child to the bottom", () => {
 	const f = view();
 	f.component.render(80);
@@ -342,7 +376,34 @@ test("a child dialog keeps Escape for the child instead of the Parent stop key",
 	assert.equal(screenHasDismissPrompt(["Working... (esc to interrupt)"]), true);
 	assert.equal(screenHasDismissPrompt(["\x1b[2mEsc to go back\x1b[0m"]), true);
 	assert.equal(screenHasDismissPrompt(["plain transcript"]), false);
+	// The native /resume picker prints no "esc to cancel": its header and sort
+	// line are what identify it, so Esc must close it instead of stopping the Task.
+	const nativeResume = [
+		"Resume Session (Current Folder)  ◉ Current Folder | ○ All  Name: All  Sort: Threaded",
+		"tab scope · re:<pattern> regex · \"phrase\" exact",
+		"ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rename",
+		">",
+		"› PARENT_TRANSCRIPT  now",
+		"  CHILD_PROMPT  now",
+	];
+	assert.equal(screenHasDismissPrompt(nativeResume), true);
+	const paddedResume = [
+		"─".repeat(80),
+		"",
+		nativeResume[0]!,
+		...Array.from({ length: 8 }, () => ""),
+		...nativeResume.slice(1),
+		"─".repeat(80),
+	];
+	assert.equal(
+		screenHasDismissPrompt(paddedResume),
+		true,
+		"a padded native picker is recognised outside the eight-line tail, inside the editor slot",
+	);
 	assert.equal(screenHasDismissPrompt(Array.from({ length: 10 }, (_, index) => (index === 0 ? "esc to cancel" : `line ${index}`))), false, "only the visible tail is considered");
+	assert.equal(screenHasExplicitDialog(["Working... (esc to interrupt)"]), false, "a running-turn hint is not an open dialog");
+	assert.equal(screenHasExplicitDialog(["Select a model", "  esc to cancel"]), true);
+	assert.equal(screenHasExplicitDialog(nativeResume), true, "the native session picker is an open dialog");
 
 	const f = view();
 	f.session.frameLines = ["Select a model", "  esc to cancel"];
@@ -352,6 +413,166 @@ test("a child dialog keeps Escape for the child instead of the Parent stop key",
 	f.component.render(80);
 	assert.equal(f.component.hasDismissibleOverlay(), false);
 	f.component.dispose();
+});
+
+const CHILD_COLS = 120;
+const childRule = () => "─".repeat(CHILD_COLS);
+
+/**
+ * The child's transcript: header, the prompt that started the turn, the nested
+ * Agent rows and the finished turn. It is deliberately tall so the editor slot
+ * sits far below it, as in a real attached child.
+ */
+const CHILD_TRANSCRIPT = [
+	"",
+	"[Skills]",
+	"  paseo, paseo-advisor, paseo-committee",
+	"",
+	"[Extensions]",
+	"  pi-attach.ts, pty-control.ts, session-guard.ts",
+	"",
+	"",
+	" CHILD_PROMPT_E2E",
+	"",
+	"",
+	" ◇ Explore · Nested probe one · ↓ to manage",
+	"",
+	"",
+	" ◇ Explore · Nested probe two · ↓ to manage",
+	"",
+	"",
+	" CHILD_TURN_DONE",
+	"",
+	"",
+	"",
+];
+
+/** The child's own Agent List (below the editor slot) and its footer. */
+const CHILD_DOCK = [
+	"  2 running · ↓ to manage",
+	"  ◯ main",
+	"  ◯ explore  Nested probe one                                            running · 16s",
+	"  ◯ explore  Nested probe two                                            running · 16s",
+	"/tmp/pi-attach-e2e/work • general-purpose: Live child probe",
+	"↑20 ↓10 0.0%/128k (auto)                                                       fake-model",
+];
+
+/** An idle child: its editor between the two rules that delimit the slot. */
+const IDLE_EDITOR = [childRule(), "", childRule()];
+
+/** A real Pi `ui.select` dialog, as an attached child's `/agents` draws it. */
+const AGENTS_PICKER = [
+	childRule(),
+	"",
+	" Subagents",
+	"",
+	"   Explore · Nested probe one · running · 12s",
+	" → Explore · Nested probe two · running · 12s",
+	"",
+	" ↑↓ navigate  enter select  escape/ctrl+c cancel",
+	"",
+	childRule(),
+];
+
+/** The real 37-row viewport of an attached child (Pi 1.7.0 in a 120x44 host). */
+function attachedChildScreen(slot: string[], transcript: string[] = CHILD_TRANSCRIPT): string[] {
+	const rows = [...transcript, ...slot, ...CHILD_DOCK];
+	return [...rows, ...Array.from({ length: Math.max(0, 37 - rows.length) }, () => "")];
+}
+
+test("an attached child's /agents picker keeps Escape above the eight-row tail", () => {
+	// The live end-to-end probe produced this exact layout: the child's own
+	// Agent List and footer push the picker's hint to row 28 of 37. A fixed tail
+	// of eight rows missed it, so Esc closed the picker and stopped the child.
+	const screen = attachedChildScreen(AGENTS_PICKER);
+	assert.equal(screen.length, 37);
+	const hintRow = screen.findIndex((line) => line.includes("escape/ctrl+c cancel"));
+	assert.equal(hintRow, 28, "the hint sits where the real capture puts it");
+	assert.ok(screen.length - hintRow > 8, "the hint is outside the old eight-row tail");
+
+	assert.equal(screenHasDismissPrompt(screen), true, "the child's picker owns Escape");
+	assert.equal(screenHasExplicitDialog(screen), true, "a picker owns Escape even in a finished viewer");
+	assert.equal(focusedChildEscapeAction("running", true, screenHasExplicitDialog(screen)), "forward");
+	assert.equal(focusedChildEscapeAction("done", true, screenHasExplicitDialog(screen)), "forward");
+
+	const f = view();
+	f.session.frameLines = screen;
+	f.component.render(CHILD_COLS);
+	assert.equal(f.component.hasDismissibleOverlay(), true);
+	assert.equal(f.component.hasExplicitDialog(), true);
+	f.component.dispose();
+});
+
+test("a child transcript is never read as an open modal", () => {
+	// A Subagent writing about Pi's own keys, or a session that quotes a picker
+	// header, must not pin Escape to the child forever: only the editor slot
+	// (where Pi mounts dialogs) may advertise a dismiss key.
+	const transcript = [
+		"The picker prints esc to cancel, and Resume Session pads its list.",
+		" ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off)",
+		"Resume Session (Current Folder) is the header Pi draws.",
+		"↑↓ navigate  enter select  escape/ctrl+c cancel",
+		"Done. The child is idle and takes input again.",
+	];
+	const screen = attachedChildScreen(IDLE_EDITOR, [...transcript, ...CHILD_TRANSCRIPT]);
+	assert.equal(screen.length, 37);
+	assert.equal(screenHasDismissPrompt(screen), false, "an idle child's editor owns no dialog");
+	assert.equal(screenHasExplicitDialog(screen), false);
+
+	// A transcript rule and hint immediately above the editor slot are still
+	// transcript, not a dialog.
+	const adjacent = attachedChildScreen(IDLE_EDITOR, [
+		" CHILD FOLLOW-UP",
+		" ↑↓ navigate  enter select  escape/ctrl+c cancel",
+		childRule(),
+		"",
+	]);
+	assert.equal(screenHasDismissPrompt(adjacent), false);
+	assert.equal(screenHasExplicitDialog(adjacent), false);
+});
+
+test("a running turn's interrupt hint in the editor border belongs to the child", () => {
+	// Pi embeds the work status in the editor's top border, and that row is the
+	// second-to-last rule of the screen, so the dock window still sees it.
+	const status = "── ⠋ Thinking ";
+	const banner = status + "─".repeat(CHILD_COLS - status.length - " (esc to interrupt) ".length) + " (esc to interrupt) ";
+	const screen = attachedChildScreen([banner, "live child input", childRule()]);
+	assert.equal(screenHasDismissPrompt(screen), true, "Esc interrupts the child's own turn");
+	assert.equal(screenHasExplicitDialog(screen), false, "a turn hint is not an open dialog");
+	assert.equal(focusedChildEscapeAction("running", true, screenHasExplicitDialog(screen)), "forward");
+	assert.equal(
+		focusedChildEscapeAction("done", true, screenHasExplicitDialog(screen)),
+		"close",
+		"an idle viewer's startup help does not pin it open",
+	);
+});
+
+test("a padded native session picker is found inside the editor slot", () => {
+	// /resume pads its list, so its title and filter hints sit far above the
+	// last eight rows; the transcript above it may itself contain rules.
+	const sessions = Array.from({ length: 10 }, (_, index) => ` ${index === 0 ? "→ " : "  "}session ${index + 1} · main`);
+	const picker = [
+		childRule(),
+		"",
+		"Resume Session (Current Folder)                                  ◉ Current Folder | ○ All  Name: All  Sort: Threaded",
+		"tab scope · re:<pattern> regex · \"phrase\" exact",
+		"ctrl+s sort · ctrl+n named · ctrl+d delete · ctrl+p path (off) · ctrl+r rename",
+		">",
+		...sessions,
+		"",
+		childRule(),
+	];
+	const screen = attachedChildScreen(picker, [" CHILD_PROMPT", childRule(), "", " CHILD_TURN_DONE", ""]);
+	assert.equal(screen.length, 37);
+	assert.equal(screenHasDismissPrompt(screen), true);
+	assert.equal(screenHasExplicitDialog(screen), true);
+});
+
+test("a child that paints no rule still keeps Escape for a hint in the tail", () => {
+	// A different TUI (or a clipped dialog) may not draw Pi's rules at all.
+	const screen = [...Array.from({ length: 20 }, (_, index) => `transcript ${index}`), "Select a model", "  esc to cancel"];
+	assert.equal(screenHasDismissPrompt(screen), true);
+	assert.equal(screenHasExplicitDialog(screen), true);
 });
 
 test("answerTerminalQueries handles the query forms Pi and other TUIs use", () => {

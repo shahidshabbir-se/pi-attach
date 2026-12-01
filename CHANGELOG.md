@@ -1,8 +1,12 @@
 # Changelog
 
-## [0.3.3] - 2026-11-30
+## [0.3.4] - 2026-11-30
 
-**Known issue:** While Pi's native `/resume` picker is open with Subagents active, the Agent List may intercept navigation keys. Use the picker search to select a session; avoid Esc in an attached child until this is fixed.
+- Input ownership is decided by what is actually focused. Up/Down reach an attached child's own `/agents` picker, editor and autocomplete when the Parent Agent List is blurred, instead of moving the list behind them. Native `/resume` is recognised in both the Parent and an attached child, so its arrows and Enter stay with the picker and Esc closes the picker rather than stopping the Task or closing a finished viewer. The Agent List also treats a selector mounted in the editor slot as foreign focus, not as the editor.
+- The `Esc` guard reads only the child's keyboard-owning rows — the bottom-most rule-delimited block, where Pi draws its editor and mounts every dialog, plus the last rows of the screen — instead of a fixed eight-row tail. An attached child's own Agent List and footer can push its `/agents` picker hint to row 28 of 37, and a padded `/resume` list hides its header even higher; both kept Esc before, but the tail rule missed them and stopped the running child. Transcript rows no longer count as an open dialog.
+- Added `test/tui-input-probe.py` (also `npm run test:tui-input`): a real-PTY regression probe for attached-child `/agents`, attached-child `/resume`, and Parent `/resume` with a Subagent active.
+
+## [0.3.3] - 2026-11-30
 
 - **Native `/resume` tree.** Every Subagent session is now written into the Parent's Pi session directory with a `parentSession` link, so `/resume` shows the Parent and its Subagents as one thread. Nested Tasks appear under the child that spawned them, on both PTY and RPC transports.
 - Session ownership is recorded per Task. A resume continues a file in place only when the Task marker, Parent link and location all match; the Parent/sibling files, another Task's session, and same-Parent files without a marker are refused or copied with a new id. Sources are never rewritten, so a live writer cannot lose an append to a header rename.
