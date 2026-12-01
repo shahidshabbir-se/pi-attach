@@ -25,7 +25,16 @@ import {
 } from "./pty-protocol.ts";
 import { formatToolCall } from "./render.ts";
 import { piInvocation } from "./rpc-child.ts";
-import { discardEmptySession, isParentSessionFile, prepareChildSession } from "./session-tree.ts";
+import { discardEmptySession, discardUnusedSession, isParentSessionFile, prepareChildSession, sessionOwnershipIssue } from "./session-tree.ts";
+import {
+	SESSION_GUARD_ENV,
+	SESSION_GUARD_FILES_ENV,
+	SESSION_GUARD_OWN_ENV,
+	SESSION_GUARD_PARENT_ENV,
+	SESSION_GUARD_TASK_ENV,
+	sessionGuardExtensionPath,
+	sessionGuardManifestChain,
+} from "./session-guard.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
 /**
@@ -91,6 +100,8 @@ export interface PtyLauncherOptions {
 	agentDir?: string;
 	/** Absolute path to the child control extension. */
 	controlExtension?: string;
+	/** Absolute path to the child session guard extension. */
+	guardExtension?: string;
 	/** PTY geometry. The view can resize it later through the launch handle. */
 	cols?: number;
 	rows?: number;
@@ -165,6 +176,7 @@ export function ptyChildArgs(
 		projectTrust?: boolean;
 		sessionFile?: string;
 		appendPrompt?: boolean;
+		guardExtension?: string;
 	},
 ): string[] {
 	const agent = request.agent;
@@ -208,6 +220,9 @@ export function ptyChildArgs(
 	// Explicit `--extension` survives `--no-extensions`, so the control channel
 	// is present even for an agent that inherits nothing else.
 	args.push("--extension", options.controlExtension ?? ptyControlExtensionPath());
+	// The session guard must also survive `--no-extensions`: it is the only
+	// in-process defence against `/resume` opening the Parent or a sibling.
+	args.push("--extension", options.guardExtension ?? sessionGuardExtensionPath());
 	return args;
 }
 
@@ -241,9 +256,14 @@ class PtyChildRun {
 	private agentStarted = false;
 	/** A TUI dialog is waiting for the human; the child is not stuck. */
 	private uiPromptActive = false;
+	/** The session the child last reported; tracks `/new` and `/resume`. */
 	private sessionFile: string | undefined;
-	/** The prepared file was created by this launch and may be removed if empty. */
-	private sessionCreated = false;
+	/** The file this launch prepared, kept separately from a later switch. */
+	private preparedSessionFile: string | undefined;
+	/** The prepared file was created by this launch and may still be an orphan. */
+	private preparedSessionCreated = false;
+	/** Stat immediately after preparation; an unchanged file was never written. */
+	private preparedSessionStat: { size: number; mtimeMs: number } | undefined;
 	/** The prepared session has no recorded prompt and needs the agent's. */
 	private appendPrompt = true;
 	private readyTimer: NodeJS.Timeout | undefined;
@@ -406,8 +426,11 @@ class PtyChildRun {
 				taskId: this.request.task.id,
 				resumeSessionFile: this.request.resumeSessionFile,
 			});
+			this.preparedSessionFile = prepared.file;
 			this.sessionFile = prepared.file;
-			this.sessionCreated = prepared.created;
+			this.request.onSessionPrepared?.(prepared.file);
+			this.preparedSessionCreated = prepared.created;
+			if (prepared.created) this.preparedSessionStat = statOf(prepared.file);
 			this.appendPrompt = prepared.needsPrompt;
 
 			if (Array.isArray(this.request.limits.mcpServers) && this.request.limits.mcpServers.length > 0) {
@@ -463,6 +486,7 @@ class PtyChildRun {
 				promptFile: this.promptFile!,
 				parentModel: this.options.parentModel,
 				controlExtension: this.options.controlExtension,
+				guardExtension: this.options.guardExtension,
 				tuiMode: this.options.tuiMode,
 				projectTrust: this.options.projectTrust,
 				sessionFile: this.sessionFile,
@@ -483,6 +507,11 @@ class PtyChildRun {
 			PI_ATTACH_LEDGER: ledgerPath(this.request.sessionDir, this.request.task.id),
 			[CONTROL_SOCKET_ENV]: this.socketPath!,
 			[CONTROL_TOKEN_ENV]: this.token,
+			[SESSION_GUARD_ENV]: "1",
+			[SESSION_GUARD_FILES_ENV]: sessionGuardManifestChain(this.request.sessionDir),
+			[SESSION_GUARD_PARENT_ENV]: this.request.parentSessionFile ?? "",
+			[SESSION_GUARD_TASK_ENV]: this.request.task.id,
+			[SESSION_GUARD_OWN_ENV]: this.preparedSessionFile ?? "",
 			TERM: this.options.terminalName ?? "xterm-256color",
 		};
 
@@ -765,11 +794,11 @@ class PtyChildRun {
 		this.clearReconnectTimer();
 
 		const first = !this.readyReceived;
-		const candidate = ready.sessionFile;
-		// A child's `/resume` can select the Parent because both files live in
-		// the same directory. Keep the prepared child session instead of
-		// emitting a self-link that a later resume would have to refuse.
-		const reported = candidate && !isParentSessionFile(candidate, this.request.parentSessionFile) ? candidate : this.sessionFile;
+		const candidate = this.safeReportedSession(ready.sessionFile);
+		// A child's `/resume` can select the Parent or a sibling because both
+		// files live in the same directory. Keep the child's own session instead
+		// of recording a history this Task does not own.
+		const reported = candidate ?? this.sessionFile;
 		if (first) {
 			this.readyReceived = true;
 			this.resolveReady();
@@ -836,14 +865,27 @@ class PtyChildRun {
 	private async refreshSessionFile(): Promise<void> {
 		try {
 			const stats = await this.sendCommand({ type: "get_session_stats" });
-			const sessionFile = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
-			if (sessionFile && sessionFile !== this.sessionFile && !isParentSessionFile(sessionFile, this.request.parentSessionFile)) {
+			const sessionFile = this.safeReportedSession(typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined);
+			if (sessionFile && sessionFile !== this.sessionFile) {
 				this.sessionFile = sessionFile;
 				this.emit({ kind: "started", sessionFile });
 			}
 		} catch {
 			// The session file also arrives with the Delivery's usage stats.
 		}
+	}
+
+	/** A reported file is usable only when this Task owns it. */
+	private safeReportedSession(file: string | undefined): string | undefined {
+		if (!file) return undefined;
+		if (isParentSessionFile(file, this.request.parentSessionFile)) return undefined;
+		const issue = sessionOwnershipIssue({
+			source: file,
+			sessionDir: this.request.sessionFileDir ?? this.request.sessionDir,
+			parentSessionFile: this.request.parentSessionFile,
+			taskId: this.request.task.id,
+		});
+		return issue ? undefined : file;
 	}
 
 	private handleEvent(event: PtySessionEvent): void {
@@ -1105,11 +1147,17 @@ class PtyChildRun {
 		this.cleanup();
 	}
 
-	/** Remove the prepared session only when this launch created it and it is empty. */
+	/**
+	 * Remove the file this launch prepared when no child ever wrote to it, even
+	 * if it was a non-empty copy of an existing session. If it changed, only a
+	 * still-empty new header is removed; a real transcript is kept.
+	 */
 	private discardPreparedSession(): void {
-		if (!this.sessionCreated) return;
-		this.sessionCreated = false;
-		discardEmptySession(this.sessionFile, this.request.task.id);
+		if (!this.preparedSessionCreated) return;
+		this.preparedSessionCreated = false;
+		const file = this.preparedSessionFile;
+		if (discardUnusedSession(file, this.request.task.id, this.preparedSessionStat)) return;
+		discardEmptySession(file, this.request.task.id);
 	}
 
 	private stopChildAfterFinish(): void {
@@ -1346,6 +1394,15 @@ function plainTerminal(text: string): string {
 
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+function statOf(file: string): { size: number; mtimeMs: number } | undefined {
+	try {
+		const stat = fs.statSync(file);
+		return { size: stat.size, mtimeMs: stat.mtimeMs };
+	} catch {
+		return undefined;
+	}
 }
 
 function waitingForInputText(kind: unknown, title: unknown): string {

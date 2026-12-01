@@ -7,12 +7,15 @@ import { CURRENT_SESSION_VERSION, SessionManager } from "@earendil-works/pi-codi
 import {
 	SESSION_VERSION,
 	discardEmptySession,
+	discardUnusedSession,
 	isParentSessionFile,
 	isSessionInitialized,
+	ownershipIssueMessage,
 	prepareChildSession,
 	readPiAttachTaskId,
 	readSessionHeader,
 	sessionNeedsAgentPrompt,
+	sessionOwnershipIssue,
 } from "../src/session-tree.ts";
 
 const TASK = "sa-test";
@@ -298,6 +301,44 @@ test("a same-Parent file without a Task marker is refused instead of adopted", (
 			/did not create for this Task/,
 		);
 		assert.doesNotMatch(fs.readFileSync(sibling, "utf-8"), /piAttach/, "the sibling was not rewritten");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("ownership problems are reportable before a resume is queued", () => {
+	const dir = root();
+	try {
+		const parent = sessionFile(dir, "parent");
+		const child = sessionFile(dir, "child", { parentSession: parent, taskId: TASK, messages: ["ours"] });
+		const sibling = sessionFile(dir, "sibling", { parentSession: parent, taskId: "sa-other", messages: ["theirs"] });
+		const legacy = sessionFile(dir, "legacy", { parentSession: parent, messages: ["old sibling"] });
+
+		assert.equal(sessionOwnershipIssue({ source: child, sessionDir: dir, parentSessionFile: parent, taskId: TASK }), undefined);
+		assert.deepEqual(sessionOwnershipIssue({ source: parent, sessionDir: dir, parentSessionFile: parent, taskId: TASK }), { code: "parent-session" });
+		assert.deepEqual(sessionOwnershipIssue({ source: sibling, sessionDir: dir, parentSessionFile: parent, taskId: TASK }), { code: "other-task", taskId: "sa-other" });
+		assert.deepEqual(sessionOwnershipIssue({ source: legacy, sessionDir: dir, parentSessionFile: parent, taskId: TASK }), { code: "unmarked-sibling" });
+		assert.match(ownershipIssueMessage({ code: "other-task", taskId: "sa-other" }), /belongs to a different Subagent/);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an untouched prepared copy can be discarded even though it is not empty", () => {
+	const dir = root();
+	try {
+		const parent = sessionFile(dir, "parent");
+		const legacyDir = path.join(dir, "subagents");
+		fs.mkdirSync(legacyDir);
+		const legacy = sessionFile(legacyDir, "legacy", { messages: ["copied history"] });
+		const prepared = prepare(dir, { parentSessionFile: parent, resumeSessionFile: legacy, newId: () => "prepared" });
+		assert.equal(prepared.created, true);
+		assert.equal(isSessionInitialized(prepared.file), true, "the copy starts with the source's entries");
+
+		const stat = fs.statSync(prepared.file);
+		assert.equal(discardUnusedSession(prepared.file, TASK, { size: stat.size, mtimeMs: stat.mtimeMs }), true);
+		assert.equal(fs.existsSync(prepared.file), false, "the untouched copy is removed");
+		assert.equal(fs.existsSync(legacy), true, "the source is untouched");
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}

@@ -79,9 +79,10 @@ test("a resumed child continues its session and skips the system prompt", () => 
 });
 
 test("tool selection and the extension opt-out are passed through", () => {
-	const args = childArgs(request({ tools: ["read", "grep"], extensions: "none" }), { promptFile: "/p" });
+	const args = childArgs(request({ tools: ["read", "grep"], extensions: "none" }), { promptFile: "/p", guardExtension: "/ext/session-guard.ts" });
 	assert.equal(args[args.indexOf("--tools") + 1], "read,grep");
 	assert.ok(args.includes("--no-extensions"));
+	assert.deepEqual(allValues(args, "--extension"), ["/ext/session-guard.ts"], "the guard survives the extension opt-out");
 
 	const inherited = childArgs(request(), { promptFile: "/p" });
 	assert.ok(!inherited.includes("--tools"));
@@ -102,23 +103,24 @@ function allValues(args: string[], flag: string): string[] {
 	return values;
 }
 
-test("no limits means no extra flags", () => {
-	const args = childArgs(request(), { promptFile: "/p.md" });
+test("no limits means only the session guard is loaded", () => {
+	const args = childArgs(request(), { promptFile: "/p.md", guardExtension: "/ext/session-guard.ts" });
 	assert.equal(valueOf(args, "--thinking"), undefined);
 	assert.equal(args.includes("--no-skills"), false);
 	assert.equal(args.includes("--no-mcp"), false);
 	assert.equal(args.includes("--no-context-files"), false);
-	assert.equal(args.includes("--extension"), false);
+	assert.deepEqual(allValues(args, "--extension"), ["/ext/session-guard.ts"]);
 });
 
 test("effort, skills, context and hooks become child flags", () => {
 	const args = childArgs(request({}, { effort: "high", skills: ["skills/review", "skills/wiki.md"], contextFiles: "none", hooks: ["hooks/guard.ts"] }), {
 		promptFile: "/p.md",
+		guardExtension: "/ext/session-guard.ts",
 	});
 	assert.equal(valueOf(args, "--thinking"), "high");
 	assert.deepEqual(allValues(args, "--skill"), ["skills/review", "skills/wiki.md"]);
 	assert.equal(args.includes("--no-context-files"), true);
-	assert.deepEqual(allValues(args, "--extension"), ["hooks/guard.ts"]);
+	assert.deepEqual(allValues(args, "--extension"), ["hooks/guard.ts", "/ext/session-guard.ts"]);
 });
 
 test("skills: none and mcpServers: none disable both entirely", () => {
@@ -228,6 +230,40 @@ test("a launch that fails before spawning removes its header-only session", () =
 			parentSessionFile: parent,
 		});
 		assert.deepEqual(readdirSync(sessions).filter((name) => name.endsWith(".jsonl")), ["parent.jsonl"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a spawn failure removes a non-empty prepared copy, not just a header", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-copy-orphan-"));
+	const sessions = join(root, "sessions");
+	const legacyDir = join(sessions, "subagents");
+	mkdirSync(legacyDir, { recursive: true });
+	const parent = join(sessions, "parent.jsonl");
+	writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: root })}\n`);
+	const legacy = join(legacyDir, "child.jsonl");
+	writeFileSync(
+		legacy,
+		`${JSON.stringify({ type: "session", version: 3, id: "legacy", timestamp: new Date().toISOString(), cwd: root })}\n${JSON.stringify({ type: "message", message: { role: "user", content: "keep" } })}\n`,
+	);
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => {
+			throw new Error("spawn failed");
+		}) as never,
+	});
+
+	try {
+		launcher.launch({
+			...requestBase(root),
+			sessionDir: legacyDir,
+			sessionFileDir: sessions,
+			parentSessionFile: parent,
+			resumeSessionFile: legacy,
+		});
+		assert.deepEqual(readdirSync(sessions).filter((name) => name.endsWith(".jsonl")), ["parent.jsonl"], "the prepared copy is gone");
+		assert.deepEqual(readdirSync(legacyDir).filter((name) => name.endsWith(".jsonl")), ["child.jsonl"], "the source is untouched");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

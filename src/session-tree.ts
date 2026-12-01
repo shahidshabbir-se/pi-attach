@@ -89,6 +89,84 @@ export function readPiAttachTaskId(header: SessionHeader): string | undefined {
 }
 
 /**
+ * Why a session cannot be continued for this Task. These are the same refusals
+ * `prepareChildSession` makes, exposed separately so a caller can give feedback
+ * *before* it queues a Task that would fail at launch (and keep failing).
+ */
+export type SessionOwnershipIssue =
+	| { code: "parent-session" }
+	| { code: "parent-copy" }
+	| { code: "other-task"; taskId: string }
+	| { code: "unmarked-sibling" };
+
+export interface SessionOwnershipOptions {
+	/** The session file being considered for a resume. */
+	source: string;
+	/** Directory Pi scans for `/resume`; normally the Parent's session directory. */
+	sessionDir: string;
+	parentSessionFile?: string;
+	taskId: string;
+}
+
+/**
+ * Inspect a resume source without creating, copying, or rewriting anything.
+ * Returns undefined for a file whose ownership cannot be established (a missing
+ * or malformed file is a different problem, and the launcher reports it).
+ */
+export function sessionOwnershipIssue(options: SessionOwnershipOptions): SessionOwnershipIssue | undefined {
+	try {
+		const source = path.resolve(options.source);
+		if (!fs.existsSync(source)) return undefined;
+		const header = readSessionHeader(source);
+		const parentSessionFile = options.parentSessionFile ? path.resolve(options.parentSessionFile) : undefined;
+		const sourcePath = canonicalPath(source);
+		const parentPath = parentSessionFile ? canonicalPath(parentSessionFile) : undefined;
+
+		if (parentPath && sourcePath === parentPath) return { code: "parent-session" };
+		const parentHeader = parentSessionFile ? readHeaderIfPresent(parentSessionFile) : undefined;
+		if (parentHeader && header.id === parentHeader.id) return { code: "parent-copy" };
+
+		const marker = readPiAttachTaskId(header);
+		if (marker && marker !== options.taskId) return { code: "other-task", taskId: marker };
+
+		const owner = typeof header.parentSession === "string" && header.parentSession.trim() ? canonicalPath(header.parentSession) : undefined;
+		const ownerIsParent = Boolean(owner && parentPath && owner === parentPath);
+		const inPlace = path.dirname(sourcePath) === canonicalPath(path.resolve(options.sessionDir));
+		if (!marker && inPlace && ownerIsParent && parentPath) return { code: "unmarked-sibling" };
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The internal refusal text shared by `prepareChildSession` and tests. */
+export function describeOwnershipIssue(issue: SessionOwnershipIssue): string {
+	switch (issue.code) {
+		case "parent-session":
+			return "Refusing to resume the Parent session as its own child.";
+		case "parent-copy":
+			return "Refusing to resume a copy of the Parent session as its own child.";
+		case "other-task":
+			return `Refusing to resume a session owned by another Task (${issue.taskId}).`;
+		case "unmarked-sibling":
+			return "Refusing to adopt a session that pi-attach did not create for this Task.";
+	}
+}
+
+/** Human-facing feedback for a resume that would otherwise fail at launch. */
+export function ownershipIssueMessage(issue: SessionOwnershipIssue): string {
+	switch (issue.code) {
+		case "parent-session":
+		case "parent-copy":
+			return "That Subagent's saved session is the Parent session. Continue from the Parent's own Agent List instead, so two writers never share one history.";
+		case "other-task":
+			return "That Subagent's saved session belongs to a different Subagent. Resume the owner instead of continuing this Task.";
+		case "unmarked-sibling":
+			return "That Subagent's saved session was not created by pi-attach for this Task, so continuing it could interleave two histories. Start a new Task instead.";
+	}
+}
+
+/**
  * True when `file` is the Parent session. A child's `/resume` can select the
  * Parent because they share a session directory; treating that file as the
  * child's session would write a `parentSession` self-link or re-parent the
@@ -97,6 +175,11 @@ export function readPiAttachTaskId(header: SessionHeader): string | undefined {
 export function isParentSessionFile(file: string, parentSessionFile: string | undefined): boolean {
 	if (!parentSessionFile) return false;
 	return canonicalPath(file) === canonicalPath(parentSessionFile);
+}
+
+/** True when both paths name the same file, resolving symlinks and case. */
+export function isSameSessionFile(left: string, right: string): boolean {
+	return canonicalPath(left) === canonicalPath(right);
 }
 
 /**
@@ -200,6 +283,31 @@ export function discardEmptySession(file: string | undefined, taskId: string): b
 }
 
 /**
+ * Remove a file a launch prepared but no child ever wrote to. The expected
+ * stat is taken immediately after creation, so a copied session (which is
+ * non-empty from the first byte) is still an orphan when the child never
+ * opened it, while any append makes this return false and keeps the file.
+ * The header must still name this Task; a source session is never passed here.
+ */
+export function discardUnusedSession(
+	file: string | undefined,
+	taskId: string,
+	expected: { size: number; mtimeMs: number } | undefined,
+): boolean {
+	if (!file || !expected) return false;
+	try {
+		const header = readSessionHeader(file);
+		if (readPiAttachTaskId(header) !== taskId) return false;
+		const current = fs.statSync(file);
+		if (current.size !== expected.size || current.mtimeMs !== expected.mtimeMs) return false;
+		fs.rmSync(file, { force: true });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Resolve the file a child should run, creating or safely copying as needed.
  * The returned file always lives directly in `sessionDir`, so Pi can discover
  * it, and its header points at `parentSessionFile` whenever one is available.
@@ -232,29 +340,21 @@ export function prepareChildSession(options: PrepareChildSessionOptions): Prepar
 	const sourcePath = canonicalPath(source);
 	const parentPath = parentSessionFile ? canonicalPath(parentSessionFile) : undefined;
 
-	if (parentPath && sourcePath === parentPath) {
-		throw new Error("Refusing to resume the Parent session as its own child.");
-	}
-	const parentHeader = parentSessionFile ? readHeaderIfPresent(parentSessionFile) : undefined;
-	if (parentHeader && header.id === parentHeader.id) {
-		throw new Error("Refusing to resume a copy of the Parent session as its own child.");
-	}
+	const issue = sessionOwnershipIssue({
+		source,
+		sessionDir,
+		parentSessionFile,
+		taskId: options.taskId,
+	});
+	if (issue) throw new Error(describeOwnershipIssue(issue));
 
 	const marker = readPiAttachTaskId(header);
-	if (marker && marker !== options.taskId) {
-		throw new Error(`Refusing to resume a session owned by another Task (${marker}).`);
-	}
-
 	const owner = typeof header.parentSession === "string" && header.parentSession.trim() ? canonicalPath(header.parentSession) : undefined;
 	const ownerIsParent = Boolean(owner && parentPath && owner === parentPath);
 	const inPlace = path.dirname(sourcePath) === canonicalPath(sessionDir);
 
 	if (marker === options.taskId && inPlace && (ownerIsParent || (!parentPath && !owner))) {
 		return { file: source, created: false, needsPrompt: sessionNeedsAgentPrompt(source) };
-	}
-
-	if (!marker && inPlace && ownerIsParent && parentPath) {
-		throw new Error("Refusing to adopt a session that pi-attach did not create for this Task.");
 	}
 
 	const copy = copySession(source, sessionDir, header, {
@@ -431,7 +531,7 @@ function forEachLine(file: string, visit: (line: string) => boolean, maxBytes = 
 	}
 }
 
-function canonicalPath(file: string): string {
+export function canonicalPath(file: string): string {
 	let resolved: string;
 	try {
 		resolved = fs.realpathSync.native(file);

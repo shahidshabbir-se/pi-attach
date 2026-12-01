@@ -5,7 +5,16 @@ import { readMemory } from "./agents.ts";
 import { ledgerPath, readLedger } from "./ledger.ts";
 import { createFilteredAgentDir } from "./mcp.ts";
 import { formatToolCall } from "./render.ts";
-import { discardEmptySession, isParentSessionFile, prepareChildSession } from "./session-tree.ts";
+import { discardEmptySession, discardUnusedSession, isParentSessionFile, prepareChildSession, sessionOwnershipIssue } from "./session-tree.ts";
+import {
+	SESSION_GUARD_ENV,
+	SESSION_GUARD_FILES_ENV,
+	SESSION_GUARD_OWN_ENV,
+	SESSION_GUARD_PARENT_ENV,
+	SESSION_GUARD_TASK_ENV,
+	sessionGuardExtensionPath,
+	sessionGuardManifestChain,
+} from "./session-guard.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
 export interface DialogRequest {
@@ -33,6 +42,8 @@ export interface RpcLauncherOptions {
 	stopGraceMs?: number;
 	/** Agent directory to mirror for MCP filtering; defaults to Pi's own. */
 	agentDir?: string;
+	/** The child's explicit session guard extension; overridable in tests. */
+	guardExtension?: string;
 }
 
 /**
@@ -67,7 +78,7 @@ export function piInvocation(): { command: string; args: string[] } {
 
 export function childArgs(
 	request: LaunchRequest,
-	options: { promptFile: string; parentModel?: string; sessionFile?: string; appendPrompt?: boolean },
+	options: { promptFile: string; parentModel?: string; sessionFile?: string; appendPrompt?: boolean; guardExtension?: string },
 ): string[] {
 	const agent = request.agent;
 	const resumed = Boolean(request.resumeSessionFile);
@@ -102,6 +113,9 @@ export function childArgs(
 	// Hooks are extensions, which Pi loads in order.
 	for (const hook of limits.hooks ?? []) args.push("--extension", hook);
 
+	// Explicit `--extension` survives `--no-extensions`; RPC clients can switch
+	// sessions too, so the same in-process guard protects this transport.
+	args.push("--extension", options.guardExtension ?? sessionGuardExtensionPath());
 	return args;
 }
 
@@ -134,8 +148,12 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			let settled = false;
 			let child: ChildProcess | undefined;
 			let promptFile: string | undefined;
+			/** The file this launch prepared; kept separate from a later switch. */
+			let preparedSessionFile: string | undefined;
+			let preparedSessionCreated = false;
+			let preparedSessionStat: { size: number; mtimeMs: number } | undefined;
+			/** The session the child currently expects to append to. */
 			let childSessionFile: string | undefined;
-			let childSessionCreated = false;
 			let appendPrompt = true;
 			let filteredAgentDir: string | undefined;
 			const stopTimers: NodeJS.Timeout[] = [];
@@ -159,12 +177,9 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				child?.stdin?.end();
 				if (promptFile) fs.rmSync(promptFile, { force: true });
 				if (filteredAgentDir) fs.rmSync(filteredAgentDir, { recursive: true, force: true });
-				// Nothing was spawned, so no writer can race this cleanup. A spawned
-				// child removes its own empty session when its exit arrives.
-				if (!child && childSessionCreated && event.kind !== "settled") {
-					discardEmptySession(childSessionFile, request.task.id);
-					childSessionCreated = false;
-				}
+				// A spawn that never produced a process has no writer, so its
+				// prepared file (including a non-empty copy) is safe to remove.
+				if (!child && event.kind !== "settled") discardPreparedSession();
 			};
 
 			try {
@@ -182,8 +197,11 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 					taskId: request.task.id,
 					resumeSessionFile: request.resumeSessionFile,
 				});
+				preparedSessionFile = prepared.file;
 				childSessionFile = prepared.file;
-				childSessionCreated = prepared.created;
+				request.onSessionPrepared?.(prepared.file);
+				preparedSessionCreated = prepared.created;
+				if (prepared.created) preparedSessionStat = statOf(prepared.file);
 				appendPrompt = prepared.needsPrompt;
 
 				// Only the servers this agent named may connect: Pi reads mcp.json
@@ -204,7 +222,13 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			const invocation = options.invocation ?? piInvocation();
 			const args = [
 				...invocation.args,
-				...childArgs(request, { promptFile, parentModel: options.parentModel, sessionFile: childSessionFile, appendPrompt }),
+				...childArgs(request, {
+					promptFile,
+					parentModel: options.parentModel,
+					sessionFile: childSessionFile,
+					appendPrompt,
+					guardExtension: options.guardExtension,
+				}),
 				...(filteredAgentDir ? ["--agent-dir", filteredAgentDir] : []),
 				...(options.extraArgs ?? []),
 			];
@@ -375,6 +399,8 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 					sendCommand({ type: "get_last_assistant_text" }),
 					sendCommand({ type: "get_session_stats" }),
 				]);
+				const reported = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
+				reportSessionFile(reported);
 				const answer = typeof text.data?.text === "string" ? text.data.text : assistantText;
 				if (assistantError) {
 					finish({ kind: "failed", error: assistantError, partial: answer });
@@ -415,6 +441,17 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				send({ type: "extension_ui_response", id, ...response });
 			};
 
+			/**
+			 * Remove a prepared file no child ever wrote to; a changed file is
+			 * kept (an empty new header is still removed) so real transcripts stay.
+			 */
+			const discardPreparedSession = (): void => {
+				if (!preparedSessionCreated) return;
+				preparedSessionCreated = false;
+				if (discardUnusedSession(preparedSessionFile, request.task.id, preparedSessionStat)) return;
+				discardEmptySession(preparedSessionFile, request.task.id);
+			};
+
 			let proc: ChildProcess;
 			try {
 				const depth = Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
@@ -429,6 +466,11 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 						// draw nested rows without a second channel.
 						PI_ATTACH_TASK_ID: request.task.id,
 						PI_ATTACH_LEDGER: ledgerPath(request.sessionDir, request.task.id),
+						[SESSION_GUARD_ENV]: "1",
+						[SESSION_GUARD_FILES_ENV]: sessionGuardManifestChain(request.sessionDir),
+						[SESSION_GUARD_PARENT_ENV]: request.parentSessionFile ?? "",
+						[SESSION_GUARD_TASK_ENV]: request.task.id,
+						[SESSION_GUARD_OWN_ENV]: preparedSessionFile ?? "",
 					},
 				});
 			} catch (error) {
@@ -461,18 +503,15 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			});
 
 			proc.on("error", (error) => {
+				// A spawn error may never produce an `exit`, so clean up here too.
+				discardPreparedSession();
 				finish({ kind: "failed", error: `Could not start the subagent: ${describe(error)}` });
 			});
 
 			proc.on("exit", (code, signal) => {
 				for (const resolve of pending.values()) resolve({ type: "response", success: false, error: "child exited" });
 				pending.clear();
-				// The child is gone, so an empty pre-created session can be removed
-				// safely. A session with entries stays for diagnostics and resume.
-				if (childSessionCreated) {
-					discardEmptySession(childSessionFile, request.task.id);
-					childSessionCreated = false;
-				}
+				discardPreparedSession();
 				if (settled || stopped) return;
 				const detail = stderr.trim() ? `\n${stderr.trim()}` : "";
 				finish({
@@ -481,16 +520,33 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				});
 			});
 
+			/** Record a session the child reports, ignoring the Parent's own file. */
+			const reportSessionFile = (reported: string | undefined): void => {
+				// A child's `/resume` can select the Parent or a sibling because both
+				// files live in the same directory. Keep the prepared child file
+				// instead of recording a history this Task does not own.
+				const usable =
+					reported &&
+					!isParentSessionFile(reported, request.parentSessionFile) &&
+					!sessionOwnershipIssue({
+						source: reported,
+						sessionDir: request.sessionFileDir ?? request.sessionDir,
+						parentSessionFile: request.parentSessionFile,
+						taskId: request.task.id,
+					});
+				const next = usable ? reported : childSessionFile;
+				if (next && next !== childSessionFile) {
+					childSessionFile = next;
+					emit({ kind: "started", sessionFile: next });
+				}
+			};
+
 			// Ask for the session file path once the child is up; it is not in the spawn result.
 			void (async () => {
 				await new Promise((resolve) => proc.once("spawn", resolve));
 				const stats = await sendCommand({ type: "get_session_stats" });
 				const reported = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
-				// A child's `/resume` can select the Parent because both files live in
-				// the same directory. Keep the prepared child file instead of recording
-				// a self-link that a later resume would have to refuse.
-				const sessionFile = reported && !isParentSessionFile(reported, request.parentSessionFile) ? reported : childSessionFile;
-				emit({ kind: "started", sessionFile });
+				reportSessionFile(reported);
 				const response = await sendCommand({ type: "prompt", message: request.task.prompt });
 				if (!response.success) finish({ kind: "failed", error: response.error ?? "The child rejected the prompt." });
 				else if (response.data?.disposition === "handled") finish({ kind: "failed", error: "The child handled the prompt without starting an agent run." });
@@ -569,4 +625,13 @@ function rpcToolResult(value: unknown, isError: boolean, duration: unknown = und
 
 function describe(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+function statOf(file: string): { size: number; mtimeMs: number } | undefined {
+	try {
+		const stat = fs.statSync(file);
+		return { size: stat.size, mtimeMs: stat.mtimeMs };
+	} catch {
+		return undefined;
+	}
 }

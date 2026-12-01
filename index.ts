@@ -18,7 +18,8 @@ import { PtyCompositeView, compositeChildRows, compositeReservedRows, type Compo
 import { TerminalHandoff } from "./src/pty-handoff.ts";
 import { createPtyRuntime, type PtyRuntime } from "./src/pty-runtime.ts";
 import { replayTasks } from "./src/replay.ts";
-import { isSessionInitialized } from "./src/session-tree.ts";
+import { isSessionInitialized, ownershipIssueMessage, sessionOwnershipIssue } from "./src/session-tree.ts";
+import { removeSessionGuardManifest, sessionGuardManifestPath, writeSessionGuardManifest } from "./src/session-guard.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
 import { createAttachedTranscript } from "./src/transcript-view.ts";
 import { agentLabel, agentListHint, agentListLayout, agentListLines, pickerLine, deliveryHeadline, launchLine, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
@@ -134,6 +135,11 @@ export default function (pi: ExtensionAPI) {
 	let ledgerWrittenAt = 0;
 	let ledgerTimer: ReturnType<typeof setTimeout> | undefined;
 	let sessionDir = "";
+	/** Parent mode: the ownership manifest this process's children read. */
+	let sessionGuardFile: string | undefined;
+	let sessionGuardSignature = "";
+	/** Parent mode: session files prepared but not yet reported by the child. */
+	const preparedSessionFiles = new Map<string, string>();
 	/** Parent mode: cached reads of each child's published Task list. */
 	const ledgers = new LedgerCache();
 	/** Bumped on every repaint so the Agent List knows its cached render is stale. */
@@ -143,6 +149,35 @@ export default function (pi: ExtensionAPI) {
 	let spin = 0;
 	let spinner: ReturnType<typeof setInterval> | undefined;
 	let lastHint = "";
+
+	/**
+	 * Publish the sessions this process owns. A child's guard reads the manifest
+	 * before every switch, which catches live siblings whose `/new` session has
+	 * no ownership marker in its header. Written only when the set changes.
+	 */
+	const refreshSessionGuard = () => {
+		if (!registry || !sessionGuardFile) return;
+		let parentSessionFile: string | undefined;
+		try {
+			parentSessionFile = lastContext?.sessionManager.getSessionFile();
+		} catch {
+			parentSessionFile = undefined;
+		}
+		const sessions = registry
+			.all()
+			.map((task) => ({ file: task.sessionFile ?? preparedSessionFiles.get(task.id), taskId: task.id }))
+			.filter((session): session is { file: string; taskId: string } => Boolean(session.file))
+			.sort((left, right) => left.taskId.localeCompare(right.taskId));
+		const signature = JSON.stringify({ parentSessionFile, sessions });
+		if (signature === sessionGuardSignature) return;
+		sessionGuardSignature = signature;
+		try {
+			writeSessionGuardManifest(sessionGuardFile, { pid: process.pid, parentSessionFile, sessions });
+		} catch {
+			// A guard manifest is a safety net, not a reason to fail a Task. The
+			// child's header checks still catch marked siblings and the Parent.
+		}
+	};
 
 	/**
 	 * A child republishes its own Task list after every change, so a Parent can
@@ -379,6 +414,9 @@ export default function (pi: ExtensionAPI) {
 
 		// Pi's session directory for this Parent, including when it is ephemeral.
 		const sessionFileDir = ctx.sessionManager.getSessionDir() || SessionManager.create(ctx.cwd).getSessionDir();
+		const supportDir = path.join(sessionFileDir, "subagents");
+		sessionGuardFile = sessionGuardManifestPath(supportDir);
+		sessionGuardSignature = "";
 		registry = new TaskRegistry({
 			concurrency: config.concurrency,
 			messageMode: config.messageMode,
@@ -389,13 +427,29 @@ export default function (pi: ExtensionAPI) {
 			resolveAgent,
 			// Support files stay in a nested folder; session files go directly into
 			// the Parent's session directory, where Pi's /resume lists them.
-			sessionDir: (sessionDir = path.join(sessionFileDir, "subagents")),
+			sessionDir: (sessionDir = supportDir),
 			sessionFileDir,
 			parentSessionFile: ctx.sessionManager.getSessionFile(),
 			canResume: (file) => isSessionInitialized(file),
+			onSessionPrepared: (taskId, file) => {
+				preparedSessionFiles.set(taskId, file);
+				refreshSessionGuard();
+			},
+			resumeProblem: (file, taskId) => {
+				const issue = sessionOwnershipIssue({
+					source: file,
+					sessionDir: sessionFileDir,
+					parentSessionFile: ctx.sessionManager.getSessionFile(),
+					taskId,
+				});
+				return issue ? ownershipIssueMessage(issue) : undefined;
+			},
 			cwd: ctx.cwd,
 			launcher: createLauncher(ctx),
 			onUpdate: (changed) => {
+				// The child's reported file is now authoritative; the prepared
+				// placeholder is no longer needed for the live manifest.
+				if (changed?.sessionFile) preparedSessionFiles.delete(changed.id);
 				// A repaint is cheap; rebuilding the attached transcript is not. Only
 				// invalidate it for the Task being viewed (or an adopt, which has none).
 				if (!changed || changed.id === activeTaskId) transcriptRevision++;
@@ -406,11 +460,13 @@ export default function (pi: ExtensionAPI) {
 					compositeClose?.("exit");
 				}
 				selection.index(taskIds());
+				refreshSessionGuard();
 				repaint();
 				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
 			},
 			onDelivery: deliver,
 			onTerminal: (task) => {
+				preparedSessionFiles.delete(task.id);
 				persist(task);
 				// While a handoff is attached the runtime defers the stop until the
 				// view returns, so the child is never killed under the user.
@@ -418,6 +474,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			newId: () => `sa-${randomSuffix()}`,
 		});
+		refreshSessionGuard();
 		return registry;
 	};
 
@@ -912,7 +969,7 @@ export default function (pi: ExtensionAPI) {
 		let failure: string | undefined;
 		let reason = "error";
 		try {
-			const result = await ptyRuntime!.reopen(task.id, task.sessionFile, { cwd: ctx.cwd });
+			const result = await ptyRuntime!.reopen(task.id, task.sessionFile, { cwd: ctx.cwd, guardDir: sessionDir });
 			if ("error" in result) {
 				failure = result.error;
 				if (lastContext === ctx) ctx.ui.notify(`Could not reopen the real Pi TUI: ${failure}`, "warning");
@@ -1275,6 +1332,10 @@ export default function (pi: ExtensionAPI) {
 		unsubscribeInput = undefined;
 		registry?.shutdown();
 		registry = undefined;
+		removeSessionGuardManifest(sessionGuardFile);
+		sessionGuardFile = undefined;
+		sessionGuardSignature = "";
+		preparedSessionFiles.clear();
 		widgetInstalled = false;
 		widgetRepaint = undefined;
 		attachRepaint = undefined;

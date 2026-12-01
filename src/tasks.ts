@@ -96,6 +96,12 @@ export interface LaunchRequest {
 	sessionFileDir?: string;
 	/** The Parent's Pi session file, for the child header's `parentSession` link. */
 	parentSessionFile?: string;
+	/**
+	 * Called as soon as the launcher has prepared the child's session file,
+	 * before the child is spawned. The Parent can publish ownership immediately,
+	 * so a sibling cannot switch onto a file that is about to have a writer.
+	 */
+	onSessionPrepared?(file: string): void;
 	/** The Parent's own directory, where user-level config is resolved from. */
 	parentCwd: string;
 	/** Where the child runs, and what happens to that place afterwards. */
@@ -173,6 +179,14 @@ export interface TaskRegistryOptions {
 	 * leave them looking like a saved transcript.
 	 */
 	canResume?(file: string): boolean;
+	/**
+	 * Why a recorded session cannot be resumed for this Task (for example it
+	 * belongs to a sibling). Checked before queueing, so an unusable ownership
+	 * mismatch gives feedback instead of failing every resume at launch.
+	 */
+	resumeProblem?(file: string, taskId: string): string | undefined;
+	/** Called when a launcher prepares a child's session file, before spawning. */
+	onSessionPrepared?(taskId: string, file: string): void;
 	/** The Parent's directory, used when no environment factory is given. */
 	cwd: string;
 	now?: () => number;
@@ -297,6 +311,8 @@ export class TaskRegistry {
 		if (this.options.canResume && !this.options.canResume(task.sessionFile)) {
 			return { ok: false, error: "That Subagent has no saved transcript to resume." };
 		}
+		const problem = this.options.resumeProblem?.(task.sessionFile, task.id);
+		if (problem) return { ok: false, error: problem };
 		if (!message.trim()) return { ok: false, error: "The message is empty." };
 
 		task.transcript.push({ kind: "steering", text: message });
@@ -453,6 +469,7 @@ export class TaskRegistry {
 				model: task.model,
 				sessionFileDir: this.options.sessionFileDir,
 				parentSessionFile: this.options.parentSessionFile,
+				onSessionPrepared: (file) => this.options.onSessionPrepared?.(task.id, file),
 				emit: (event) => this.apply(task, event),
 			});
 			if (task.state === "running") this.handles.set(task.id, handle);

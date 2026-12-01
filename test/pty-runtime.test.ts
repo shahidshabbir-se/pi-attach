@@ -20,6 +20,11 @@ import { checkPtySupport, createPtyRuntime } from "../src/pty-runtime.ts";
 import type { PtyExitEvent, PtyProcess, PtySpawnOptions } from "../src/pty-child.ts";
 import { TaskRegistry, type LaunchRequest, type Task } from "../src/tasks.ts";
 
+/** The checkout root, so a guard path assertion is not absolute-machine specific. */
+function extensionRoot(): string {
+	return path.resolve(import.meta.dirname, "..");
+}
+
 class FakeScreen implements MirrorScreen {
 	readonly writes: string[] = [];
 	content = "";
@@ -664,7 +669,11 @@ test(
 test("a finished session reopens as a real Pi TUI with a clean child environment", { timeout: 10_000 }, async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-reopen-"));
 	const sessionFile = path.join(dir, "child.jsonl");
-	fs.writeFileSync(sessionFile, '{"type":"session","version":3,"id":"child","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/work"}\n');
+	const parentSession = path.join(dir, "parent.jsonl");
+	fs.writeFileSync(
+		sessionFile,
+		`${JSON.stringify({ type: "session", version: 3, id: "child", timestamp: "2025-01-01T00:00:00.000Z", cwd: "/work", parentSession, piAttach: { taskId: "sa-pty" } })}\n`,
+	);
 	const screen = new FakeScreen();
 	const spawned: Array<{ command: string; args: string[]; options: PtySpawnOptions }> = [];
 	const child = new FakePty();
@@ -689,15 +698,21 @@ test("a finished session reopens as a real Pi TUI with a clean child environment
 
 		assert.equal(spawned.length, 1);
 		assert.equal(spawned[0]!.command, "pi");
-		assert.deepEqual(spawned[0]!.args, [
+		assert.deepEqual(spawned[0]!.args.slice(0, 7), [
 			"--no-extensions",
 			"--extension",
 			"/tmp/fixture.ts",
+			"--extension",
+			path.join(extensionRoot(), "src", "session-guard.ts"),
 			"--session",
 			sessionFile,
-			"--tui-mode",
-			"fullscreen",
 		]);
+		assert.deepEqual(spawned[0]!.args.slice(7), ["--tui-mode", "fullscreen"]);
+		assert.equal(spawned[0]!.options.env.PI_ATTACH_SESSION_GUARD, "1");
+		assert.equal(spawned[0]!.options.env.PI_ATTACH_SESSION_GUARD_OWN, sessionFile);
+		assert.equal(spawned[0]!.options.env.PI_ATTACH_SESSION_GUARD_PARENT, parentSession);
+		assert.equal(spawned[0]!.options.env.PI_ATTACH_SESSION_GUARD_TASK, "sa-pty");
+		assert.ok(spawned[0]!.options.env.PI_ATTACH_SESSION_GUARD_FILES?.endsWith(`session-guard-${process.pid}.json`));
 		assert.equal(spawned[0]!.options.cwd, dir);
 		assert.equal(spawned[0]!.options.cols, 90);
 		assert.equal(spawned[0]!.options.rows, 30);

@@ -49,6 +49,8 @@ function harness(
 		parentSessionFile?: string;
 		/** Whether a recorded session file is initialized enough to resume. */
 		canResume?: (file: string) => boolean;
+		/** A known ownership problem that must fail before a resume is queued. */
+		resumeProblem?: (file: string, taskId: string) => string | undefined;
 		/** Model a launcher that reports the child process exit (PTY). */
 		handleOnExit?: boolean;
 		/** Model a launcher that reports it is deliberately holding the child alive. */
@@ -114,6 +116,7 @@ function harness(
 		sessionFileDir: options.sessionFileDir,
 		parentSessionFile: options.parentSessionFile,
 		canResume: options.canResume,
+		resumeProblem: options.resumeProblem,
 		cwd: "/work",
 		now: () => now,
 		onUpdate: () => {
@@ -260,6 +263,22 @@ test("resume refuses live Tasks and Tasks without a transcript", () => {
 	assert.equal(h.registry.resume(running.id, "again").ok, false);
 	h.launches[0]?.emit({ kind: "settled", answer: "done" });
 	assert.match(h.registry.resume(running.id, "again").error ?? "", /no saved transcript/);
+});
+
+test("an ownership mismatch is refused before it queues an unusable resume", () => {
+	const h = harness({
+		resumeProblem: (file, taskId) => (file === "/sessions/sibling.jsonl" ? `The session belongs to another Subagent, not ${taskId}.` : undefined),
+	});
+	const task = h.registry.start("explore", "first").task!;
+	h.launches[0]?.emit({ kind: "started", sessionFile: "/sessions/sibling.jsonl" });
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+
+	const resumed = h.registry.resume(task.id, "continue that other history");
+	assert.equal(resumed.ok, false);
+	assert.match(resumed.error ?? "", /another Subagent/);
+	assert.equal(h.launches.length, 1, "no child was launched into a mismatched session");
+	assert.equal(h.registry.get(task.id)?.state, "done", "the Task is not left running or queued");
+	assert.equal(h.registry.get(task.id)?.transcript.at(-1)?.text, "first", "the rejected message was not recorded");
 });
 
 test("resume refuses a header-only session that never initialized", () => {

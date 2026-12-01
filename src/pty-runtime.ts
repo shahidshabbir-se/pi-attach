@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { createRequire } from "node:module";
 
 import {
@@ -14,6 +15,16 @@ import {
 import { PtySession, childEnvironment, createXtermScreen, piPtyArgs, type PtySessionLike } from "./pty-attach.ts";
 import type { MirrorScreen } from "./pty-mirror.ts";
 import { piInvocation } from "./rpc-child.ts";
+import {
+	SESSION_GUARD_ENV,
+	SESSION_GUARD_FILES_ENV,
+	SESSION_GUARD_OWN_ENV,
+	SESSION_GUARD_PARENT_ENV,
+	SESSION_GUARD_TASK_ENV,
+	sessionGuardExtensionPath,
+	sessionGuardManifestChain,
+} from "./session-guard.ts";
+import { readPiAttachTaskId, readSessionHeader } from "./session-tree.ts";
 import type { ChildLauncher } from "./tasks.ts";
 
 /**
@@ -43,6 +54,7 @@ export interface PtyRuntimeOptions {
 	stopGraceMs?: number;
 	agentDir?: string;
 	controlExtension?: string;
+	guardExtension?: string;
 	cols?: number;
 	rows?: number;
 	readyTimeoutMs?: number;
@@ -59,6 +71,8 @@ export interface PtyRuntimeOptions {
 export interface PtyReopenOptions {
 	/** Working directory for the viewer; the session header keeps its own cwd. */
 	cwd?: string;
+	/** Support directory holding the Parent's live session manifest. */
+	guardDir?: string;
 	/** How long to wait for the Task's original child to exit before giving up. */
 	exitTimeoutMs?: number;
 	/** How long the viewer gets to exit after SIGTERM before SIGKILL. */
@@ -350,6 +364,7 @@ export function createPtyRuntime(options: PtyRuntimeOptions = {}): PtyRuntimeRes
 		stopGraceMs: options.stopGraceMs,
 		agentDir: options.agentDir,
 		controlExtension: options.controlExtension,
+		guardExtension: options.guardExtension,
 		cols,
 		rows,
 		readyTimeoutMs: options.readyTimeoutMs,
@@ -466,10 +481,29 @@ export function createPtyRuntime(options: PtyRuntimeOptions = {}): PtyRuntimeRes
 			delete env.PI_ATTACH_TASK_ID;
 			delete env.PI_ATTACH_LEDGER;
 
+			// The viewer writes the same session file as the finished child, and
+			// its `/resume` lists the Parent and siblings too. Give it the same
+			// in-process guard and the parent/task identity from the header.
+			let header: ReturnType<typeof readSessionHeader> | undefined;
+			try {
+				header = readSessionHeader(sessionFile);
+			} catch {
+				header = undefined;
+			}
+			const parentSessionFile = header && typeof header.parentSession === "string" && header.parentSession.trim() ? header.parentSession : undefined;
+			env[SESSION_GUARD_ENV] = "1";
+			env[SESSION_GUARD_FILES_ENV] = sessionGuardManifestChain(
+				reopenOptions.guardDir ?? path.join(path.dirname(sessionFile), "subagents"),
+				env[SESSION_GUARD_FILES_ENV],
+			);
+			if (parentSessionFile) env[SESSION_GUARD_PARENT_ENV] = parentSessionFile;
+			env[SESSION_GUARD_TASK_ENV] = header ? readPiAttachTaskId(header) ?? "" : "";
+			env[SESSION_GUARD_OWN_ENV] = sessionFile;
+
 			session = new PtySession({
 				spawn: (file, args, spawnOptions) => baseSpawn(file, args, { ...spawnOptions, env }),
 				file: invocation.command,
-				args: [...invocation.args, ...piPtyArgs({ sessionFile, args: options.extraArgs })],
+				args: [...invocation.args, ...piPtyArgs({ sessionFile, args: [...(options.extraArgs ?? []), "--extension", sessionGuardExtensionPath()] })],
 				cwd: reopenOptions.cwd,
 				env,
 				cols: viewerCols,

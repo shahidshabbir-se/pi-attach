@@ -234,7 +234,12 @@ test("the child runs the interactive TUI, not RPC, with the same session and lim
 		contextFiles: "none",
 		hooks: ["/hooks/guard.ts"],
 	});
-	const args = ptyChildArgs(request, { promptFile: "/tmp/prompt.md", parentModel: "x/y", controlExtension: "/ext/pty-control.ts" });
+	const args = ptyChildArgs(request, {
+		promptFile: "/tmp/prompt.md",
+		parentModel: "x/y",
+		controlExtension: "/ext/pty-control.ts",
+		guardExtension: "/ext/session-guard.ts",
+	});
 
 	assert.deepEqual(args.slice(0, 2), ["--tui-mode", "fullscreen"]);
 	assert.equal(args.includes("--mode"), false);
@@ -245,17 +250,21 @@ test("the child runs the interactive TUI, not RPC, with the same session and lim
 	assert.equal(valueOf(args, "--tools"), "read,grep");
 	assert.equal(valueOf(args, "--thinking"), "high");
 	assert.deepEqual(allValues(args, "--skill"), ["/skills/review"]);
-	assert.deepEqual(allValues(args, "--extension"), ["/hooks/guard.ts", "/ext/pty-control.ts"]);
+	assert.deepEqual(allValues(args, "--extension"), ["/hooks/guard.ts", "/ext/pty-control.ts", "/ext/session-guard.ts"]);
 	assert.equal(args.includes("--no-context-files"), true);
 });
 
 test("a resumed PTY child keeps its session and loads the control extension", () => {
 	const request = { ...requestBase("/tmp/pty-resume"), resumeSessionFile: "/tmp/child.jsonl" };
-	const args = ptyChildArgs(request, { promptFile: "/p.md", controlExtension: "/ext/pty-control.ts" });
+	const args = ptyChildArgs(request, {
+		promptFile: "/p.md",
+		controlExtension: "/ext/pty-control.ts",
+		guardExtension: "/ext/session-guard.ts",
+	});
 	assert.equal(valueOf(args, "--session"), "/tmp/child.jsonl");
 	assert.equal(args.includes("--session-dir"), false);
 	assert.equal(args.includes("--append-system-prompt"), false);
-	assert.deepEqual(allValues(args, "--extension"), ["/ext/pty-control.ts"]);
+	assert.deepEqual(allValues(args, "--extension"), ["/ext/pty-control.ts", "/ext/session-guard.ts"]);
 });
 
 test("a resumed PTY session without a recorded prompt keeps the agent prompt", () => {
@@ -347,10 +356,52 @@ test("a PTY launch that fails before spawning removes its header-only session", 
 	}
 });
 
-test("an agent that disables extensions still gets the control extension", () => {
-	const args = ptyChildArgs(requestBase("/tmp/pty-none", { extensions: "none" }), { promptFile: "/p.md", controlExtension: "/ext/pty-control.ts" });
+test("a PTY spawn failure removes a non-empty prepared copy, not just a header", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-copy-orphan-"));
+	const sessions = path.join(dir, "sessions");
+	const legacyDir = path.join(sessions, "subagents");
+	fs.mkdirSync(legacyDir, { recursive: true });
+	const parent = path.join(sessions, "parent.jsonl");
+	fs.writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: dir })}\n`);
+	const legacy = path.join(legacyDir, "child.jsonl");
+	fs.writeFileSync(
+		legacy,
+		`${JSON.stringify({ type: "session", version: 3, id: "legacy", timestamp: new Date().toISOString(), cwd: dir })}\n${JSON.stringify({ type: "message", message: { role: "user", content: "keep" } })}\n`,
+	);
+	const events: ChildEvent[] = [];
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		spawnPty: () => {
+			throw new Error("spawn failed");
+		},
+	});
+
+	try {
+		launcher.launch({
+			...requestBase(dir),
+			sessionDir: legacyDir,
+			sessionFileDir: sessions,
+			parentSessionFile: parent,
+			resumeSessionFile: legacy,
+			emit: (event) => events.push(event),
+		});
+		await waitFor(() => events.find((event) => event.kind === "failed"), "spawn failure");
+		assert.deepEqual(fs.readdirSync(sessions).filter((name) => name.endsWith(".jsonl")), ["parent.jsonl"], "the prepared copy is gone");
+		assert.deepEqual(fs.readdirSync(legacyDir).filter((name) => name.endsWith(".jsonl")), ["child.jsonl"], "the source is untouched");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("an agent that disables extensions still gets the control and session-guard extensions", () => {
+	const args = ptyChildArgs(requestBase("/tmp/pty-none", { extensions: "none" }), {
+		promptFile: "/p.md",
+		controlExtension: "/ext/pty-control.ts",
+		guardExtension: "/ext/session-guard.ts",
+	});
 	assert.equal(args.includes("--no-extensions"), true);
-	assert.equal(valueOf(args, "--extension"), "/ext/pty-control.ts");
+	assert.deepEqual(allValues(args, "--extension"), ["/ext/pty-control.ts", "/ext/session-guard.ts"]);
 });
 
 test("the Parent's project-trust decision is not left to an invisible child dialog", () => {
@@ -526,6 +577,9 @@ test("a replacement child session reconnects by PID and updates the Task's sessi
 		attacker?.destroy();
 		handle?.stop();
 		await new Promise((resolve) => setTimeout(resolve, 50));
+		// The launch's prepared file is tracked separately from the session the
+		// child switched to; when it stayed empty it is removed on exit.
+		assert.deepEqual(fs.readdirSync(path.join(dir, "sessions")).filter((name) => name.endsWith(".jsonl")), []);
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
