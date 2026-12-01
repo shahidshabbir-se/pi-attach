@@ -5,6 +5,7 @@ import { readMemory } from "./agents.ts";
 import { ledgerPath, readLedger } from "./ledger.ts";
 import { createFilteredAgentDir } from "./mcp.ts";
 import { formatToolCall } from "./render.ts";
+import { prepareChildSession } from "./session-tree.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
 export interface DialogRequest {
@@ -64,12 +65,19 @@ export function piInvocation(): { command: string; args: string[] } {
 	return { command: process.execPath, args: [] };
 }
 
-export function childArgs(request: LaunchRequest, options: { promptFile: string; parentModel?: string }): string[] {
+export function childArgs(
+	request: LaunchRequest,
+	options: { promptFile: string; parentModel?: string; sessionFile?: string },
+): string[] {
 	const agent = request.agent;
 	const resumed = Boolean(request.resumeSessionFile);
 	const args = ["--mode", "rpc", "--name", `${agent.name}: ${request.task.name || request.task.title}`];
-	if (request.resumeSessionFile) args.push("--session", request.resumeSessionFile);
+	const sessionFile = options.sessionFile ?? request.resumeSessionFile;
+	if (sessionFile) args.push("--session", sessionFile);
 	else args.push("--session-dir", request.sessionDir);
+	// Keep the child's own /new, /branch and nested children in the Parent's
+	// session directory, which is the directory Pi's /resume reads.
+	if (request.sessionFileDir) args.push("--session-dir", request.sessionFileDir);
 
 	// A resumed session already carries its system prompt; appending it again would duplicate it.
 	if (!resumed) args.push("--append-system-prompt", options.promptFile);
@@ -123,6 +131,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			let settled = false;
 			let child: ChildProcess | undefined;
 			let promptFile: string | undefined;
+			let childSessionFile: string | undefined;
 			let filteredAgentDir: string | undefined;
 			const stopTimers: NodeJS.Timeout[] = [];
 			let holdTimer: NodeJS.Timeout | undefined;
@@ -155,6 +164,13 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				const prompt = memory.text ? `${request.agent.systemPrompt}\n\n${memory.text}` : request.agent.systemPrompt;
 				fs.writeFileSync(promptFile, prompt, { encoding: "utf-8", mode: 0o600 });
 
+				childSessionFile = prepareChildSession({
+					sessionDir: request.sessionFileDir ?? request.sessionDir,
+					parentSessionFile: request.parentSessionFile,
+					cwd: request.environment.cwd,
+					resumeSessionFile: request.resumeSessionFile,
+				}).file;
+
 				// Only the servers this agent named may connect: Pi reads mcp.json
 				// from the agent directory, so give the child a mirrored one.
 				if (Array.isArray(request.limits.mcpServers) && request.limits.mcpServers.length > 0) {
@@ -173,7 +189,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			const invocation = options.invocation ?? piInvocation();
 			const args = [
 				...invocation.args,
-				...childArgs(request, { promptFile, parentModel: options.parentModel }),
+				...childArgs(request, { promptFile, parentModel: options.parentModel, sessionFile: childSessionFile }),
 				...(filteredAgentDir ? ["--agent-dir", filteredAgentDir] : []),
 				...(options.extraArgs ?? []),
 			];
@@ -448,7 +464,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			void (async () => {
 				await new Promise((resolve) => proc.once("spawn", resolve));
 				const stats = await sendCommand({ type: "get_session_stats" });
-				const sessionFile = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
+				const sessionFile = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : childSessionFile;
 				emit({ kind: "started", sessionFile });
 				const response = await sendCommand({ type: "prompt", message: request.task.prompt });
 				if (!response.success) finish({ kind: "failed", error: response.error ?? "The child rejected the prompt." });

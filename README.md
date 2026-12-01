@@ -34,7 +34,7 @@ No tmux or extra panes. PTY support and mouse behavior depend on your terminal a
 | Navigation | the child's real TUI fills the main area; the Agent List keeps focus, `↑`/`↓` select, `Enter` switches, `Esc` blurs then stops a focused child |
 | Steering   | type in the child's view; `steer` or `queue`                                                                                                   |
 | Resume     | `--session <file>` on the finished child                                                                                                       |
-| Sessions   | children write to `<parent session>/subagents`, so `/resume` stays clean                                                                       |
+| Sessions   | child sessions are real Pi sessions in the Parent's session directory, nested under it in `/resume`                                            |
 | Rendering  | the child's own Pi screen inline (full-screen fallback), or Pi's components reconstructed from RPC events                                      |
 | Worktrees  | Isolated checkout and branch per writing Task; delivery includes changes and a merge command                                                   |
 | Limits     | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent                                                           |

@@ -127,6 +127,10 @@ Raise it to delegate deeper:
 
 A child that delegates is not finished when its first turn ends: it publishes its own Task list to a ledger, the Parent draws those Tasks as indented rows with a `(+N)` count, and the Parent waits until the child's follow-up turn — the one that carries the nested result — before settling. See [ADR 0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md).
 
+## Sessions and `/resume`
+
+Every Task writes a normal Pi session into the Parent's session directory and links it with `parentSession`, so `/resume` lists the Parent and its Subagents as one thread. Nested Tasks appear under the child that spawned them. A finished Task can be resumed from the Agent List or opened directly from `/resume`; a child resumed from a forked Parent is copied into a new session instead of interleaving two histories. Support files — the child's prompt, ledger and filtered MCP directory — stay in `<parent session dir>/subagents/`, so the picker only sees sessions. See [ADR 0015](./adr/0015-child-sessions-are-discoverable-in-the-resume-tree.md).
+
 ## How the Parent learns about them
 
 `task`'s description ends with the live roster:

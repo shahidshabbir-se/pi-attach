@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CustomEditor, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, SessionManager, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Key, Markdown, MouseRegion, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { BUILTIN_AGENTS, discoverAgents, formatRoster, resolveLimits, type AgentDefinition } from "./src/agents.ts";
@@ -376,6 +376,8 @@ export default function (pi: ExtensionAPI) {
 		lastContext = ctx;
 		if (registry) return registry;
 
+		// Pi's session directory for this Parent, including when it is ephemeral.
+		const sessionFileDir = ctx.sessionManager.getSessionDir() || SessionManager.create(ctx.cwd).getSessionDir();
 		registry = new TaskRegistry({
 			concurrency: config.concurrency,
 			messageMode: config.messageMode,
@@ -384,7 +386,11 @@ export default function (pi: ExtensionAPI) {
 			resolveLimits: (agent) => resolveLimits(agent, config.agentLimits[agent.name] ?? config.agentLimits["*"], ctx.cwd),
 			createEnvironment: (task, agent) => environmentFor(ctx, task, agent),
 			resolveAgent,
-			sessionDir: (sessionDir = path.join(ctx.sessionManager.getSessionDir(), "subagents")),
+			// Support files stay in a nested folder; session files go directly into
+			// the Parent's session directory, where Pi's /resume lists them.
+			sessionDir: (sessionDir = path.join(sessionFileDir, "subagents")),
+			sessionFileDir,
+			parentSessionFile: ctx.sessionManager.getSessionFile(),
 			cwd: ctx.cwd,
 			launcher: createLauncher(ctx),
 			onUpdate: (changed) => {

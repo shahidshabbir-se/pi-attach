@@ -44,6 +44,9 @@ function harness(
 		limitsError?: string;
 		environment?: TaskEnvironment;
 		environmentError?: string;
+		/** Session directory settings forwarded to the launcher. */
+		sessionFileDir?: string;
+		parentSessionFile?: string;
 		/** Model a launcher that reports the child process exit (PTY). */
 		handleOnExit?: boolean;
 		/** Model a launcher that reports it is deliberately holding the child alive. */
@@ -106,6 +109,8 @@ function harness(
 		resolveAgent: (name) => known.find((agent) => agent.name === name),
 		launcher,
 		sessionDir: "/tmp/sessions/subagents",
+		sessionFileDir: options.sessionFileDir,
+		parentSessionFile: options.parentSessionFile,
 		cwd: "/work",
 		now: () => now,
 		onUpdate: () => {
@@ -157,6 +162,15 @@ test("starting one Task launches a child and reports a handle", () => {
 	assert.equal(h.launches[0]?.request.task.prompt, "Map the repository layout");
 	assert.equal(h.launches[0]?.request.sessionDir, "/tmp/sessions/subagents");
 	assert.equal(h.launches[0]?.request.environment.cwd, "/work");
+});
+
+test("the Parent's session directory and file reach the launcher", () => {
+	const h = harness({ sessionFileDir: "/tmp/sessions", parentSessionFile: "/tmp/sessions/parent.jsonl" });
+	h.registry.start("explore", "Map the repository layout");
+
+	assert.equal(h.launches[0]?.request.sessionDir, "/tmp/sessions/subagents");
+	assert.equal(h.launches[0]?.request.sessionFileDir, "/tmp/sessions");
+	assert.equal(h.launches[0]?.request.parentSessionFile, "/tmp/sessions/parent.jsonl");
 });
 
 test("an unknown agent fails without launching or delivering", () => {

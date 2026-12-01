@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- **Native `/resume` tree.** Every Subagent session is now written into the Parent's Pi session directory with a `parentSession` link, so `/resume` shows the Parent and its Subagents as one thread. Nested Tasks appear under the child that spawned them, on both PTY and RPC transports.
+- Resuming a child from a different Parent forks it into a new session instead of appending two histories to one file. Legacy sessions in `subagents/` are copied into the Parent's directory and linked the first time they are resumed; their old file is left intact.
+- Support files (prompt, ledger, filtered MCP directory) stay in `<parent session dir>/subagents/`, so the picker sees sessions only.
+
 ## [0.3.2] - 2026-11-30
 
 - The `@` menu ranks agents the way Claude ranks peer mentions: by name prefix, shortest name first, with no description fallback, so a partly typed filename keeps its own rows above unrelated agents. Agent rows now show the description's opening sentence instead of the whole model briefing.

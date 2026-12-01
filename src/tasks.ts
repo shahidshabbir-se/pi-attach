@@ -90,7 +90,12 @@ export interface LaunchRequest {
 	resumeSessionFile?: string;
 	/** Resolved model for the child; undefined inherits the Parent's. */
 	model?: string;
+	/** Support files for the child (prompt, ledger, filtered MCP directory). */
 	sessionDir: string;
+	/** Where the child's Pi session file must be written so `/resume` can find it. */
+	sessionFileDir?: string;
+	/** The Parent's Pi session file, for the child header's `parentSession` link. */
+	parentSessionFile?: string;
 	/** The Parent's own directory, where user-level config is resolved from. */
 	parentCwd: string;
 	/** Where the child runs, and what happens to that place afterwards. */
@@ -152,8 +157,16 @@ export interface TaskRegistryOptions {
 	resolveLimits?(agent: AgentDefinition): { limits: LaunchLimits } | { error: string };
 	/** Create the place this Task runs in. Throwing fails the Task before launch. */
 	createEnvironment?(task: Readonly<Task>, agent: AgentDefinition): TaskEnvironment;
-	/** Directory the Subagent's session file is written to. */
+	/** Directory the Subagent's support files are written to. */
 	sessionDir: string;
+	/**
+	 * Directory the Subagent's Pi session file is written to. Pi's `/resume`
+	 * lists `*.jsonl` files flat in a session directory, so this must be the
+	 * Parent's session directory, not the support directory above.
+	 */
+	sessionFileDir?: string;
+	/** The Parent's Pi session file; the child header links to it. */
+	parentSessionFile?: string;
 	/** The Parent's directory, used when no environment factory is given. */
 	cwd: string;
 	now?: () => number;
@@ -429,6 +442,8 @@ export class TaskRegistry {
 				limits: resolved.limits,
 				resumeSessionFile: task.resumeFrom,
 				model: task.model,
+				sessionFileDir: this.options.sessionFileDir,
+				parentSessionFile: this.options.parentSessionFile,
 				emit: (event) => this.apply(task, event),
 			});
 			if (task.state === "running") this.handles.set(task.id, handle);

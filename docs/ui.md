@@ -171,4 +171,5 @@ Terminals using the Kitty keyboard protocol send a release event for every press
 - The footer always describes the Parent session.
 - `Esc` stops a focused live child, as Claude does. A child dialog or `esc to interrupt` hint keeps the key, but that guard is a heuristic over the visible screen; a forwarded RPC dialog owns the keyboard while it is open. `x` in the Agent List is the explicit stop.
 - A resumed Subagent keeps the prompt it started with: `--append-system-prompt` is not applied twice, so edits to the agent file affect new Tasks only (ADR 0008).
+- Child sessions live in the Parent's session directory so `/resume` can show them threaded under it. `pi -c` chooses the most recently modified session in that directory, which can be a Subagent after it ran; use `/resume` or `--session` when the Parent must be chosen exactly.
 - Widths below ~60 columns are tested for truncation but are cramped by design.

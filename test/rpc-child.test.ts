@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ledgerPath, writeLedger } from "../src/ledger.ts";
 import { test } from "node:test";
 import type { AgentDefinition } from "../src/agents.ts";
 import { inheritEnvironment } from "../src/environment.ts";
 import { childArgs, createLineSplitter, createRpcLauncher } from "../src/rpc-child.ts";
+import { readSessionHeader } from "../src/session-tree.ts";
 import type { LaunchLimits, LaunchRequest, Task } from "../src/tasks.ts";
 
 const request = (agent: Partial<AgentDefinition> = {}, limits: LaunchLimits = {}): LaunchRequest => {
@@ -140,6 +141,102 @@ test("a resumed child keeps its session and does not repeat the system prompt", 
 	assert.equal(valueOf(args, "--session"), "/sessions/child.jsonl");
 	assert.equal(args.includes("--append-system-prompt"), false);
 	assert.equal(args.includes("--session-dir"), false);
+});
+
+test("a prepared child session is passed with the Parent's session directory", () => {
+	const prepared = {
+		...request(),
+		sessionDir: "/sessions/project/subagents",
+		sessionFileDir: "/sessions/project",
+		parentSessionFile: "/sessions/project/parent.jsonl",
+	};
+	const args = childArgs(prepared, { promptFile: "/p.md", sessionFile: "/sessions/project/child.jsonl" });
+	assert.equal(valueOf(args, "--session"), "/sessions/project/child.jsonl");
+	assert.equal(valueOf(args, "--session-dir"), "/sessions/project");
+	assert.equal(valueOf(args, "--append-system-prompt"), "/p.md");
+});
+
+test("launching a new child writes a discoverable session linked to the Parent", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-session-"));
+	const sessions = join(root, "sessions");
+	mkdirSync(sessions, { recursive: true });
+	const parent = join(sessions, "parent.jsonl");
+	writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: root })}\n`);
+	const fake = new FakeChild();
+	let spawned: string[] | undefined;
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: ((_command: string, args: string[]) => {
+			spawned = args;
+			return fake;
+		}) as never,
+	});
+
+	const base = requestBase(root);
+	const handle = launcher.launch({
+		...base,
+		sessionDir: join(sessions, "subagents"),
+		sessionFileDir: sessions,
+		parentSessionFile: parent,
+	});
+	try {
+		assert.ok(spawned, "the child was spawned");
+		const file = valueOf(spawned!, "--session");
+		assert.ok(file, "the child opens its prepared session");
+		assert.equal(dirname(file!), sessions);
+		assert.equal(valueOf(spawned!, "--session-dir"), sessions);
+		const header = readSessionHeader(file!);
+		assert.equal(header.parentSession, parent);
+		assert.ok(header.id);
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("resuming a legacy child gives the launcher a discoverable linked copy", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-legacy-"));
+	const sessions = join(root, "sessions");
+	const legacyDir = join(sessions, "subagents");
+	mkdirSync(legacyDir, { recursive: true });
+	const parent = join(sessions, "parent.jsonl");
+	writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: root })}\n`);
+	const legacy = join(legacyDir, "child.jsonl");
+	writeFileSync(legacy, `${JSON.stringify({ type: "session", version: 3, id: "legacy", timestamp: new Date().toISOString(), cwd: root })}\n`);
+	const fake = new FakeChild();
+	let spawned: string[] | undefined;
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: ((_command: string, args: string[]) => {
+			spawned = args;
+			return fake;
+		}) as never,
+	});
+
+	const base = requestBase(root);
+	const handle = launcher.launch({
+		...base,
+		sessionDir: legacyDir,
+		sessionFileDir: sessions,
+		parentSessionFile: parent,
+		resumeSessionFile: legacy,
+	});
+	try {
+		assert.ok(spawned, "the child was spawned");
+		const file = valueOf(spawned!, "--session");
+		assert.ok(file, "the child opens a session");
+		assert.notEqual(file, legacy);
+		assert.equal(dirname(file!), sessions);
+		assert.equal(readSessionHeader(file!).parentSession, parent);
+		assert.equal(valueOf(spawned!, "--append-system-prompt"), undefined, "a resumed child keeps its existing prompt");
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
 });
 
 class FakeStream extends EventEmitter {

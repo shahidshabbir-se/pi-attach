@@ -27,6 +27,7 @@ import {
 	type PtySpawnOptions,
 } from "../src/pty-child.ts";
 import type { ChildEvent, LaunchLimits, LaunchRequest, Task } from "../src/tasks.ts";
+import { readSessionHeader } from "../src/session-tree.ts";
 
 class FakePty implements PtyProcess {
 	readonly pid = 4242;
@@ -255,6 +256,54 @@ test("a resumed PTY child keeps its session and loads the control extension", ()
 	assert.equal(args.includes("--session-dir"), false);
 	assert.equal(args.includes("--append-system-prompt"), false);
 	assert.deepEqual(allValues(args, "--extension"), ["/ext/pty-control.ts"]);
+});
+
+test("a prepared PTY child opens its session in the Parent's session directory", () => {
+	const request = { ...requestBase("/tmp/pty-session"), sessionFileDir: "/tmp/pty-session/sessions" };
+	const args = ptyChildArgs(request, {
+		promptFile: "/p.md",
+		controlExtension: "/ext/pty-control.ts",
+		sessionFile: "/tmp/pty-session/sessions/child.jsonl",
+	});
+	assert.equal(valueOf(args, "--session"), "/tmp/pty-session/sessions/child.jsonl");
+	assert.equal(valueOf(args, "--session-dir"), "/tmp/pty-session/sessions");
+	assert.equal(valueOf(args, "--append-system-prompt"), "/p.md");
+});
+
+test("the PTY launcher prepares a discoverable session before spawning", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-session-"));
+	const sessions = path.join(dir, "sessions");
+	fs.mkdirSync(sessions, { recursive: true });
+	const parent = path.join(sessions, "parent.jsonl");
+	fs.writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: dir })}\n`);
+	const fake = new FakePty();
+	let spawned: { args: string[]; options: PtySpawnOptions } | undefined;
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		spawnPty: (_command, args, options) => {
+			spawned = { args, options };
+			return fake;
+		},
+	});
+	const handle = launcher.launch({
+		...requestBase(dir),
+		sessionFileDir: sessions,
+		parentSessionFile: parent,
+	});
+
+	try {
+		await waitFor(() => spawned, "spawn");
+		const file = valueOf(spawned!.args, "--session");
+		assert.ok(file, "the child opens its prepared session");
+		assert.equal(path.dirname(file!), sessions);
+		assert.equal(valueOf(spawned!.args, "--session-dir"), sessions);
+		assert.equal(readSessionHeader(file!).parentSession, parent);
+	} finally {
+		handle.stop();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("an agent that disables extensions still gets the control extension", () => {

@@ -12,13 +12,20 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { inheritEnvironment } from "../src/environment.ts";
 import { createRpcLauncher } from "../src/rpc-child.ts";
+import { readSessionHeader } from "../src/session-tree.ts";
 import type { ChildEvent, Task } from "../src/tasks.ts";
 
 const live = process.env.PI_SUBAGENTS_LIVE === "1";
 
 test("a real child settles with an answer and a nested session file", { skip: !live, timeout: 120_000 }, async () => {
 	const parentDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagents-live-"));
-	const sessionDir = path.join(parentDir, "subagents");
+	const sessionDir = path.join(parentDir, "sessions");
+	fs.mkdirSync(sessionDir, { recursive: true });
+	const parentSession = path.join(sessionDir, "parent.jsonl");
+	fs.writeFileSync(
+		parentSession,
+		`${JSON.stringify({ type: "session", version: 3, id: "live-parent", timestamp: new Date().toISOString(), cwd: process.cwd() })}\n`,
+	);
 	const events: ChildEvent[] = [];
 
 	const task: Task = {
@@ -48,7 +55,9 @@ test("a real child settles with an answer and a nested session file", { skip: !l
 					source: "builtin",
 					systemPrompt: "You are a terse test subagent. Answer in one word.",
 				},
-				sessionDir,
+				sessionDir: path.join(sessionDir, "subagents"),
+				sessionFileDir: sessionDir,
+				parentSessionFile: parentSession,
 				environment: inheritEnvironment(process.cwd()),
 				limits: {},
 				emit(event) {
@@ -73,6 +82,8 @@ test("a real child settles with an answer and a nested session file", { skip: !l
 	assert.ok(sessionFile.startsWith(sessionDir), `session file ${sessionFile} is inside ${sessionDir}`);
 	assert.ok(fs.existsSync(sessionFile), "the session file exists on disk");
 
-	// The normal picker scans session directories flat, so a nested folder stays out of it.
-	assert.equal(path.basename(path.dirname(sessionFile)), "subagents");
+	// The normal picker scans session directories flat, so the child must be in
+	// the Parent's directory and carry the link that nests it in the tree.
+	assert.equal(path.dirname(sessionFile), sessionDir);
+	assert.equal(readSessionHeader(sessionFile).parentSession, parentSession);
 });

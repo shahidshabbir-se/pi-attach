@@ -68,6 +68,10 @@ _Avoid_: alias, tier, model profile
 Continuing a finished **Subagent** in its own child session with a new message, so it keeps everything it already learned. Available by typing in its view.
 _Avoid_: restart, reopen, continue
 
+**Session tree**:
+Pi's `/resume` list, where a session is drawn under the session named by its header's `parentSession`. Every **Task** writes a normal Pi session into the **Parent**'s session directory and links it there, so Subagent sessions and their nested Tasks appear in one thread.
+_Avoid_: session list, history tree, transcript tree
+
 **Budget**:
 The optional per-**Task** token ceiling that stops a runaway **Subagent** and delivers what it produced, with the reason.
 _Avoid_: limit, quota, cap

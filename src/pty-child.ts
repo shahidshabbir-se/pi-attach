@@ -25,6 +25,7 @@ import {
 } from "./pty-protocol.ts";
 import { formatToolCall } from "./render.ts";
 import { piInvocation } from "./rpc-child.ts";
+import { prepareChildSession } from "./session-tree.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
 /**
@@ -162,6 +163,7 @@ export function ptyChildArgs(
 		controlExtension?: string;
 		tuiMode?: "fullscreen" | "regular";
 		projectTrust?: boolean;
+		sessionFile?: string;
 	},
 ): string[] {
 	const agent = request.agent;
@@ -173,8 +175,12 @@ export function ptyChildArgs(
 	// already made this decision for the same project; carry it explicitly.
 	if (options.projectTrust === true) args.push("--approve");
 	else if (options.projectTrust === false) args.push("--no-approve");
-	if (request.resumeSessionFile) args.push("--session", request.resumeSessionFile);
+	const sessionFile = options.sessionFile ?? request.resumeSessionFile;
+	if (sessionFile) args.push("--session", sessionFile);
 	else args.push("--session-dir", request.sessionDir);
+	// Keep the child's own /new, /branch and nested children in the Parent's
+	// session directory, which is the directory Pi's /resume reads.
+	if (request.sessionFileDir) args.push("--session-dir", request.sessionFileDir);
 
 	// A resumed session already carries its system prompt; appending it again
 	// would duplicate it.
@@ -385,6 +391,12 @@ class PtyChildRun {
 			if (memory.error) throw new Error(`memory could not be read: ${memory.error}`);
 			const prompt = memory.text ? `${this.request.agent.systemPrompt}\n\n${memory.text}` : this.request.agent.systemPrompt;
 			fs.writeFileSync(this.promptFile, prompt, { encoding: "utf-8", mode: 0o600 });
+			this.sessionFile = prepareChildSession({
+				sessionDir: this.request.sessionFileDir ?? this.request.sessionDir,
+				parentSessionFile: this.request.parentSessionFile,
+				cwd: this.request.environment.cwd,
+				resumeSessionFile: this.request.resumeSessionFile,
+			}).file;
 
 			if (Array.isArray(this.request.limits.mcpServers) && this.request.limits.mcpServers.length > 0) {
 				this.filteredAgentDir = createFilteredAgentDir(
@@ -441,6 +453,7 @@ class PtyChildRun {
 				controlExtension: this.options.controlExtension,
 				tuiMode: this.options.tuiMode,
 				projectTrust: this.options.projectTrust,
+				sessionFile: this.sessionFile,
 			}),
 			...(this.filteredAgentDir ? ["--agent-dir", this.filteredAgentDir] : []),
 			...(this.options.extraArgs ?? []),
@@ -739,20 +752,21 @@ class PtyChildRun {
 		this.clearReconnectTimer();
 
 		const first = !this.readyReceived;
+		const reported = ready.sessionFile ?? this.sessionFile;
 		if (first) {
 			this.readyReceived = true;
 			this.resolveReady();
-			this.sessionFile = ready.sessionFile;
-			this.emit({ kind: "started", sessionFile: ready.sessionFile });
-		} else if (ready.sessionFile && ready.sessionFile !== this.sessionFile) {
+			this.sessionFile = reported;
+			this.emit({ kind: "started", sessionFile: reported });
+		} else if (reported && reported !== this.sessionFile) {
 			// `/new`, `/resume` and a reload can all put the child in a different
 			// session. The finished Task must remember the latest one, or resuming
 			// it would reopen the session it has just left.
-			this.sessionFile = ready.sessionFile;
-			this.emit({ kind: "started", sessionFile: ready.sessionFile });
+			this.sessionFile = reported;
+			this.emit({ kind: "started", sessionFile: reported });
 		}
 
-		if (!ready.sessionFile) {
+		if (!reported) {
 			// Some Pi versions only know the path after the session is persisted;
 			// ask once, without holding up the prompt.
 			void this.refreshSessionFile();
