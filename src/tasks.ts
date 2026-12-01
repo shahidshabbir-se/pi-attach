@@ -167,6 +167,12 @@ export interface TaskRegistryOptions {
 	sessionFileDir?: string;
 	/** The Parent's Pi session file; the child header links to it. */
 	parentSessionFile?: string;
+	/**
+	 * Whether a recorded session is real enough to resume. Header-only files are
+	 * pre-created before a child writes anything, so a failed launch must not
+	 * leave them looking like a saved transcript.
+	 */
+	canResume?(file: string): boolean;
 	/** The Parent's directory, used when no environment factory is given. */
 	cwd: string;
 	now?: () => number;
@@ -288,6 +294,9 @@ export class TaskRegistry {
 		if (!task) return { ok: false, error: "That Task is gone." };
 		if (task.state === "running" || task.state === "queued") return { ok: false, error: "That Subagent is already running." };
 		if (!task.sessionFile) return { ok: false, error: "That Subagent has no saved transcript to resume." };
+		if (this.options.canResume && !this.options.canResume(task.sessionFile)) {
+			return { ok: false, error: "That Subagent has no saved transcript to resume." };
+		}
 		if (!message.trim()) return { ok: false, error: "The message is empty." };
 
 		task.transcript.push({ kind: "steering", text: message });

@@ -18,6 +18,7 @@ import { PtyCompositeView, compositeChildRows, compositeReservedRows, type Compo
 import { TerminalHandoff } from "./src/pty-handoff.ts";
 import { createPtyRuntime, type PtyRuntime } from "./src/pty-runtime.ts";
 import { replayTasks } from "./src/replay.ts";
+import { isSessionInitialized } from "./src/session-tree.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
 import { createAttachedTranscript } from "./src/transcript-view.ts";
 import { agentLabel, agentListHint, agentListLayout, agentListLines, pickerLine, deliveryHeadline, launchLine, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
@@ -391,6 +392,7 @@ export default function (pi: ExtensionAPI) {
 			sessionDir: (sessionDir = path.join(sessionFileDir, "subagents")),
 			sessionFileDir,
 			parentSessionFile: ctx.sessionManager.getSessionFile(),
+			canResume: (file) => isSessionInitialized(file),
 			cwd: ctx.cwd,
 			launcher: createLauncher(ctx),
 			onUpdate: (changed) => {

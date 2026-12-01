@@ -25,7 +25,7 @@ import {
 } from "./pty-protocol.ts";
 import { formatToolCall } from "./render.ts";
 import { piInvocation } from "./rpc-child.ts";
-import { prepareChildSession } from "./session-tree.ts";
+import { discardEmptySession, isParentSessionFile, prepareChildSession } from "./session-tree.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
 /**
@@ -164,6 +164,7 @@ export function ptyChildArgs(
 		tuiMode?: "fullscreen" | "regular";
 		projectTrust?: boolean;
 		sessionFile?: string;
+		appendPrompt?: boolean;
 	},
 ): string[] {
 	const agent = request.agent;
@@ -177,14 +178,16 @@ export function ptyChildArgs(
 	else if (options.projectTrust === false) args.push("--no-approve");
 	const sessionFile = options.sessionFile ?? request.resumeSessionFile;
 	if (sessionFile) args.push("--session", sessionFile);
-	else args.push("--session-dir", request.sessionDir);
 	// Keep the child's own /new, /branch and nested children in the Parent's
-	// session directory, which is the directory Pi's /resume reads.
+	// session directory, which is the directory Pi's /resume reads. A session
+	// file and an explicit directory are not both needed, so pass exactly one.
 	if (request.sessionFileDir) args.push("--session-dir", request.sessionFileDir);
+	else if (!sessionFile) args.push("--session-dir", request.sessionDir);
 
-	// A resumed session already carries its system prompt; appending it again
-	// would duplicate it.
-	if (!resumed) args.push("--append-system-prompt", options.promptFile);
+	// A genuine resumed session carries its persisted system message. A legacy
+	// or header-only session does not; the launcher decides from the prepared
+	// file so resuming one still restores the agent prompt.
+	if (options.appendPrompt ?? !resumed) args.push("--append-system-prompt", options.promptFile);
 	const model = request.model ?? agent.model ?? options.parentModel;
 	if (model) args.push("--model", model);
 	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
@@ -239,6 +242,10 @@ class PtyChildRun {
 	/** A TUI dialog is waiting for the human; the child is not stuck. */
 	private uiPromptActive = false;
 	private sessionFile: string | undefined;
+	/** The prepared file was created by this launch and may be removed if empty. */
+	private sessionCreated = false;
+	/** The prepared session has no recorded prompt and needs the agent's. */
+	private appendPrompt = true;
 	private readyTimer: NodeJS.Timeout | undefined;
 	private reconnectTimer: NodeJS.Timeout | undefined;
 	private promptStartTimer: NodeJS.Timeout | undefined;
@@ -364,6 +371,7 @@ class PtyChildRun {
 			// Nothing was spawned, or it has already been reaped. The registry
 			// waits for an exit before reclaiming a worktree, so report that this
 			// run can never leave a child behind.
+			this.discardPreparedSession();
 			this.notifyExit({ exitCode: 0 });
 			this.cleanup();
 			return;
@@ -391,12 +399,16 @@ class PtyChildRun {
 			if (memory.error) throw new Error(`memory could not be read: ${memory.error}`);
 			const prompt = memory.text ? `${this.request.agent.systemPrompt}\n\n${memory.text}` : this.request.agent.systemPrompt;
 			fs.writeFileSync(this.promptFile, prompt, { encoding: "utf-8", mode: 0o600 });
-			this.sessionFile = prepareChildSession({
+			const prepared = prepareChildSession({
 				sessionDir: this.request.sessionFileDir ?? this.request.sessionDir,
 				parentSessionFile: this.request.parentSessionFile,
 				cwd: this.request.environment.cwd,
+				taskId: this.request.task.id,
 				resumeSessionFile: this.request.resumeSessionFile,
-			}).file;
+			});
+			this.sessionFile = prepared.file;
+			this.sessionCreated = prepared.created;
+			this.appendPrompt = prepared.needsPrompt;
 
 			if (Array.isArray(this.request.limits.mcpServers) && this.request.limits.mcpServers.length > 0) {
 				this.filteredAgentDir = createFilteredAgentDir(
@@ -454,6 +466,7 @@ class PtyChildRun {
 				tuiMode: this.options.tuiMode,
 				projectTrust: this.options.projectTrust,
 				sessionFile: this.sessionFile,
+				appendPrompt: this.appendPrompt,
 			}),
 			...(this.filteredAgentDir ? ["--agent-dir", this.filteredAgentDir] : []),
 			...(this.options.extraArgs ?? []),
@@ -752,7 +765,11 @@ class PtyChildRun {
 		this.clearReconnectTimer();
 
 		const first = !this.readyReceived;
-		const reported = ready.sessionFile ?? this.sessionFile;
+		const candidate = ready.sessionFile;
+		// A child's `/resume` can select the Parent because both files live in
+		// the same directory. Keep the prepared child session instead of
+		// emitting a self-link that a later resume would have to refuse.
+		const reported = candidate && !isParentSessionFile(candidate, this.request.parentSessionFile) ? candidate : this.sessionFile;
 		if (first) {
 			this.readyReceived = true;
 			this.resolveReady();
@@ -820,7 +837,7 @@ class PtyChildRun {
 		try {
 			const stats = await this.sendCommand({ type: "get_session_stats" });
 			const sessionFile = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
-			if (sessionFile && sessionFile !== this.sessionFile) {
+			if (sessionFile && sessionFile !== this.sessionFile && !isParentSessionFile(sessionFile, this.request.parentSessionFile)) {
 				this.sessionFile = sessionFile;
 				this.emit({ kind: "started", sessionFile });
 			}
@@ -1040,6 +1057,8 @@ class PtyChildRun {
 	private handleExit(event: PtyExitEvent): void {
 		if (this.exitEvent) return;
 		this.child = undefined;
+		// The child is gone; a pre-created session with no entries is an orphan.
+		this.discardPreparedSession();
 		this.notifyExit(event);
 		if (this.stopped) {
 			this.cleanup();
@@ -1075,10 +1094,22 @@ class PtyChildRun {
 		this.rejectReady(new Error(event.kind === "failed" ? event.error : "The Task finished."));
 		this.clearTimers();
 		this.rejectPending(new Error("The Task finished."));
-		if (!this.child && !this.exitEvent) this.notifyExit({ exitCode: event.kind === "failed" ? 1 : 0 });
+		// A failure before the PTY exists cannot have a writer, so remove the
+		// empty header now. A spawned child is handled when its exit arrives.
+		if (!this.child && !this.exitEvent) {
+			this.discardPreparedSession();
+			this.notifyExit({ exitCode: event.kind === "failed" ? 1 : 0 });
+		}
 		this.request.emit(event);
 		this.stopChildAfterFinish();
 		this.cleanup();
+	}
+
+	/** Remove the prepared session only when this launch created it and it is empty. */
+	private discardPreparedSession(): void {
+		if (!this.sessionCreated) return;
+		this.sessionCreated = false;
+		discardEmptySession(this.sessionFile, this.request.task.id);
 	}
 
 	private stopChildAfterFinish(): void {

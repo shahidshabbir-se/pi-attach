@@ -5,7 +5,7 @@ import { readMemory } from "./agents.ts";
 import { ledgerPath, readLedger } from "./ledger.ts";
 import { createFilteredAgentDir } from "./mcp.ts";
 import { formatToolCall } from "./render.ts";
-import { prepareChildSession } from "./session-tree.ts";
+import { discardEmptySession, isParentSessionFile, prepareChildSession } from "./session-tree.ts";
 import type { ChildEvent, ChildLauncher, LaunchHandle, LaunchRequest, Usage } from "./tasks.ts";
 
 export interface DialogRequest {
@@ -67,20 +67,23 @@ export function piInvocation(): { command: string; args: string[] } {
 
 export function childArgs(
 	request: LaunchRequest,
-	options: { promptFile: string; parentModel?: string; sessionFile?: string },
+	options: { promptFile: string; parentModel?: string; sessionFile?: string; appendPrompt?: boolean },
 ): string[] {
 	const agent = request.agent;
 	const resumed = Boolean(request.resumeSessionFile);
 	const args = ["--mode", "rpc", "--name", `${agent.name}: ${request.task.name || request.task.title}`];
 	const sessionFile = options.sessionFile ?? request.resumeSessionFile;
 	if (sessionFile) args.push("--session", sessionFile);
-	else args.push("--session-dir", request.sessionDir);
 	// Keep the child's own /new, /branch and nested children in the Parent's
-	// session directory, which is the directory Pi's /resume reads.
+	// session directory, which is the directory Pi's /resume reads. A session
+	// file and an explicit directory are not both needed, so pass exactly one.
 	if (request.sessionFileDir) args.push("--session-dir", request.sessionFileDir);
+	else if (!sessionFile) args.push("--session-dir", request.sessionDir);
 
-	// A resumed session already carries its system prompt; appending it again would duplicate it.
-	if (!resumed) args.push("--append-system-prompt", options.promptFile);
+	// A genuine resumed session carries its persisted system message. A legacy
+	// or header-only session does not, and resuming without the agent prompt
+	// would start a default Pi; the launcher decides from the prepared file.
+	if (options.appendPrompt ?? !resumed) args.push("--append-system-prompt", options.promptFile);
 	const model = request.model ?? agent.model ?? options.parentModel;
 	if (model) args.push("--model", model);
 	if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
@@ -132,6 +135,8 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			let child: ChildProcess | undefined;
 			let promptFile: string | undefined;
 			let childSessionFile: string | undefined;
+			let childSessionCreated = false;
+			let appendPrompt = true;
 			let filteredAgentDir: string | undefined;
 			const stopTimers: NodeJS.Timeout[] = [];
 			let holdTimer: NodeJS.Timeout | undefined;
@@ -154,6 +159,12 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				child?.stdin?.end();
 				if (promptFile) fs.rmSync(promptFile, { force: true });
 				if (filteredAgentDir) fs.rmSync(filteredAgentDir, { recursive: true, force: true });
+				// Nothing was spawned, so no writer can race this cleanup. A spawned
+				// child removes its own empty session when its exit arrives.
+				if (!child && childSessionCreated && event.kind !== "settled") {
+					discardEmptySession(childSessionFile, request.task.id);
+					childSessionCreated = false;
+				}
 			};
 
 			try {
@@ -164,12 +175,16 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				const prompt = memory.text ? `${request.agent.systemPrompt}\n\n${memory.text}` : request.agent.systemPrompt;
 				fs.writeFileSync(promptFile, prompt, { encoding: "utf-8", mode: 0o600 });
 
-				childSessionFile = prepareChildSession({
+				const prepared = prepareChildSession({
 					sessionDir: request.sessionFileDir ?? request.sessionDir,
 					parentSessionFile: request.parentSessionFile,
 					cwd: request.environment.cwd,
+					taskId: request.task.id,
 					resumeSessionFile: request.resumeSessionFile,
-				}).file;
+				});
+				childSessionFile = prepared.file;
+				childSessionCreated = prepared.created;
+				appendPrompt = prepared.needsPrompt;
 
 				// Only the servers this agent named may connect: Pi reads mcp.json
 				// from the agent directory, so give the child a mirrored one.
@@ -189,7 +204,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			const invocation = options.invocation ?? piInvocation();
 			const args = [
 				...invocation.args,
-				...childArgs(request, { promptFile, parentModel: options.parentModel, sessionFile: childSessionFile }),
+				...childArgs(request, { promptFile, parentModel: options.parentModel, sessionFile: childSessionFile, appendPrompt }),
 				...(filteredAgentDir ? ["--agent-dir", filteredAgentDir] : []),
 				...(options.extraArgs ?? []),
 			];
@@ -452,6 +467,12 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			proc.on("exit", (code, signal) => {
 				for (const resolve of pending.values()) resolve({ type: "response", success: false, error: "child exited" });
 				pending.clear();
+				// The child is gone, so an empty pre-created session can be removed
+				// safely. A session with entries stays for diagnostics and resume.
+				if (childSessionCreated) {
+					discardEmptySession(childSessionFile, request.task.id);
+					childSessionCreated = false;
+				}
 				if (settled || stopped) return;
 				const detail = stderr.trim() ? `\n${stderr.trim()}` : "";
 				finish({
@@ -464,7 +485,11 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			void (async () => {
 				await new Promise((resolve) => proc.once("spawn", resolve));
 				const stats = await sendCommand({ type: "get_session_stats" });
-				const sessionFile = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : childSessionFile;
+				const reported = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
+				// A child's `/resume` can select the Parent because both files live in
+				// the same directory. Keep the prepared child file instead of recording
+				// a self-link that a later resume would have to refuse.
+				const sessionFile = reported && !isParentSessionFile(reported, request.parentSessionFile) ? reported : childSessionFile;
 				emit({ kind: "started", sessionFile });
 				const response = await sendCommand({ type: "prompt", message: request.task.prompt });
 				if (!response.success) finish({ kind: "failed", error: response.error ?? "The child rejected the prompt." });

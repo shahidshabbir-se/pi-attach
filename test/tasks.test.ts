@@ -47,6 +47,8 @@ function harness(
 		/** Session directory settings forwarded to the launcher. */
 		sessionFileDir?: string;
 		parentSessionFile?: string;
+		/** Whether a recorded session file is initialized enough to resume. */
+		canResume?: (file: string) => boolean;
 		/** Model a launcher that reports the child process exit (PTY). */
 		handleOnExit?: boolean;
 		/** Model a launcher that reports it is deliberately holding the child alive. */
@@ -111,6 +113,7 @@ function harness(
 		sessionDir: "/tmp/sessions/subagents",
 		sessionFileDir: options.sessionFileDir,
 		parentSessionFile: options.parentSessionFile,
+		canResume: options.canResume,
 		cwd: "/work",
 		now: () => now,
 		onUpdate: () => {
@@ -257,6 +260,16 @@ test("resume refuses live Tasks and Tasks without a transcript", () => {
 	assert.equal(h.registry.resume(running.id, "again").ok, false);
 	h.launches[0]?.emit({ kind: "settled", answer: "done" });
 	assert.match(h.registry.resume(running.id, "again").error ?? "", /no saved transcript/);
+});
+
+test("resume refuses a header-only session that never initialized", () => {
+	const h = harness({ canResume: (file) => file !== "/sessions/empty.jsonl" });
+	const task = h.registry.start("explore", "first").task!;
+	h.launches[0]?.emit({ kind: "started", sessionFile: "/sessions/empty.jsonl" });
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+
+	assert.match(h.registry.resume(task.id, "again").error ?? "", /no saved transcript/);
+	assert.equal(h.launches.length, 1, "no second child was launched");
 });
 
 test("stopping a running Task stops the child and delivers the partial output once", () => {

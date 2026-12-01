@@ -65,11 +65,11 @@ A name such as `fast` or `deep` that an agent or a **Task** asks for, which `con
 _Avoid_: alias, tier, model profile
 
 **Resume**:
-Continuing a finished **Subagent** in its own child session with a new message, so it keeps everything it already learned. Available by typing in its view.
+Continuing a finished **Subagent** in its own child session with a new message, so it keeps everything it already learned. Available by typing in its view. A resume continues a session in place only when its header names the same **Task** and **Parent**; legacy and cross-**Parent** sessions are copied to a new id rather than adopted, and a header-only session is not resumable.
 _Avoid_: restart, reopen, continue
 
 **Session tree**:
-Pi's `/resume` list, where a session is drawn under the session named by its header's `parentSession`. Every **Task** writes a normal Pi session into the **Parent**'s session directory and links it there, so Subagent sessions and their nested Tasks appear in one thread.
+Pi's `/resume` list, where a session is drawn under the session named by its header's `parentSession`. Every **Task** writes a normal Pi session into the **Parent**'s session directory and links it there, so Subagent sessions and their nested Tasks appear in one thread. Opening a child directly from Pi's picker does not relaunch it through pi-attach, so its agent launch limits are not guaranteed to apply.
 _Avoid_: session list, history tree, transcript tree
 
 **Budget**:

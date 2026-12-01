@@ -258,6 +258,18 @@ test("a resumed PTY child keeps its session and loads the control extension", ()
 	assert.deepEqual(allValues(args, "--extension"), ["/ext/pty-control.ts"]);
 });
 
+test("a resumed PTY session without a recorded prompt keeps the agent prompt", () => {
+	const request = { ...requestBase("/tmp/pty-resume"), resumeSessionFile: "/tmp/child.jsonl" };
+	const args = ptyChildArgs(request, { promptFile: "/p.md", appendPrompt: true, controlExtension: "/ext/pty-control.ts" });
+	assert.equal(valueOf(args, "--append-system-prompt"), "/p.md");
+});
+
+test("a PTY session directory is passed once, even without a session file", () => {
+	const request = { ...requestBase("/tmp/pty-session"), sessionFileDir: "/tmp/pty-session/sessions" };
+	const args = ptyChildArgs(request, { promptFile: "/p.md", controlExtension: "/ext/pty-control.ts" });
+	assert.deepEqual(allValues(args, "--session-dir"), ["/tmp/pty-session/sessions"]);
+});
+
 test("a prepared PTY child opens its session in the Parent's session directory", () => {
 	const request = { ...requestBase("/tmp/pty-session"), sessionFileDir: "/tmp/pty-session/sessions" };
 	const args = ptyChildArgs(request, {
@@ -302,6 +314,35 @@ test("the PTY launcher prepares a discoverable session before spawning", async (
 	} finally {
 		handle.stop();
 		await new Promise((resolve) => setTimeout(resolve, 50));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a PTY launch that fails before spawning removes its header-only session", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-orphan-"));
+	const sessions = path.join(dir, "sessions");
+	fs.mkdirSync(sessions, { recursive: true });
+	const parent = path.join(sessions, "parent.jsonl");
+	fs.writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: dir })}\n`);
+	const events: ChildEvent[] = [];
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		spawnPty: () => {
+			throw new Error("spawn failed");
+		},
+	});
+
+	try {
+		launcher.launch({
+			...requestBase(dir),
+			sessionFileDir: sessions,
+			parentSessionFile: parent,
+			emit: (event) => events.push(event),
+		});
+		await waitFor(() => events.find((event) => event.kind === "failed"), "spawn failure");
+		assert.deepEqual(fs.readdirSync(sessions).filter((name) => name.endsWith(".jsonl")), ["parent.jsonl"]);
+	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

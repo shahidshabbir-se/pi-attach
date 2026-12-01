@@ -3,8 +3,11 @@
 ## [Unreleased]
 
 - **Native `/resume` tree.** Every Subagent session is now written into the Parent's Pi session directory with a `parentSession` link, so `/resume` shows the Parent and its Subagents as one thread. Nested Tasks appear under the child that spawned them, on both PTY and RPC transports.
-- Resuming a child from a different Parent forks it into a new session instead of appending two histories to one file. Legacy sessions in `subagents/` are copied into the Parent's directory and linked the first time they are resumed; their old file is left intact.
+- Session ownership is recorded per Task. A resume continues a file in place only when the Task marker, Parent link and location all match; the Parent/sibling files, another Task's session, and same-Parent files without a marker are refused or copied with a new id. Sources are never rewritten, so a live writer cannot lose an append to a header rename.
+- Legacy sessions in `subagents/` are copied into the Parent's directory and linked the first time they are resumed; their old file is left intact, and a stale copy is never reused. Header fields are not trusted for filenames.
+- Only sessions with real entries are resumable; a header-only failed launch is cleaned up, and a resumed session without a recorded system prompt gets the agent prompt again.
 - Support files (prompt, ledger, filtered MCP directory) stay in `<parent session dir>/subagents/`, so the picker sees sessions only.
+- Documented the unavoidable Pi limits: direct `/resume` does not re-apply agent launch restrictions, custom `--session-dir`/worktree cwd filtering, `pi -c` selecting a child (including a removed worktree cwd), and a child's `/new` appearing as a root until relinked.
 
 ## [0.3.2] - 2026-11-30
 

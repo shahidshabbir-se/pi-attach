@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { ledgerPath, writeLedger } from "../src/ledger.ts";
@@ -135,12 +135,23 @@ test("an explicit MCP list is filtered by agent directory at launch, not by flag
 	assert.equal(args.includes("--agent-dir"), false, "the mirrored directory is added by launch(), after it is built");
 });
 
-test("a resumed child keeps its session and does not repeat the system prompt", () => {
+test("a resumed child keeps its session and relies on its persisted system prompt", () => {
 	const resumed = { ...request(), resumeSessionFile: "/sessions/child.jsonl" };
 	const args = childArgs(resumed, { promptFile: "/p.md" });
 	assert.equal(valueOf(args, "--session"), "/sessions/child.jsonl");
 	assert.equal(args.includes("--append-system-prompt"), false);
 	assert.equal(args.includes("--session-dir"), false);
+});
+
+test("a resumed session without a recorded prompt still gets the agent prompt", () => {
+	const resumed = { ...request(), resumeSessionFile: "/sessions/child.jsonl" };
+	const args = childArgs(resumed, { promptFile: "/p.md", appendPrompt: true });
+	assert.equal(valueOf(args, "--append-system-prompt"), "/p.md");
+});
+
+test("a session directory is passed once, even without a session file", () => {
+	const args = childArgs({ ...request(), sessionFileDir: "/sessions/project" }, { promptFile: "/p.md" });
+	assert.deepEqual(allValues(args, "--session-dir"), ["/sessions/project"]);
 });
 
 test("a prepared child session is passed with the Parent's session directory", () => {
@@ -196,6 +207,32 @@ test("launching a new child writes a discoverable session linked to the Parent",
 	}
 });
 
+test("a launch that fails before spawning removes its header-only session", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-orphan-"));
+	const sessions = join(root, "sessions");
+	mkdirSync(sessions, { recursive: true });
+	const parent = join(sessions, "parent.jsonl");
+	writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: root })}\n`);
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => {
+			throw new Error("spawn failed");
+		}) as never,
+	});
+
+	try {
+		launcher.launch({
+			...requestBase(root),
+			sessionDir: join(sessions, "subagents"),
+			sessionFileDir: sessions,
+			parentSessionFile: parent,
+		});
+		assert.deepEqual(readdirSync(sessions).filter((name) => name.endsWith(".jsonl")), ["parent.jsonl"]);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("resuming a legacy child gives the launcher a discoverable linked copy", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-legacy-"));
 	const sessions = join(root, "sessions");
@@ -230,7 +267,7 @@ test("resuming a legacy child gives the launcher a discoverable linked copy", ()
 		assert.notEqual(file, legacy);
 		assert.equal(dirname(file!), sessions);
 		assert.equal(readSessionHeader(file!).parentSession, parent);
-		assert.equal(valueOf(spawned!, "--append-system-prompt"), undefined, "a resumed child keeps its existing prompt");
+		assert.equal(valueOf(spawned!, "--append-system-prompt"), join(legacyDir, "prompt-sa-mcp1.md"), "a header-only legacy session gets the agent prompt");
 	} finally {
 		fake.exitCode = 0;
 		fake.emit("exit", 0, null);

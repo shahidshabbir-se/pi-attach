@@ -1,6 +1,8 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { CURRENT_SESSION_VERSION, type SessionHeader } from "@earendil-works/pi-coding-agent";
 
 /**
  * Child sessions are normal Pi session files, written directly into the
@@ -9,19 +11,22 @@ import * as path from "node:path";
  * else (the old `<session dir>/subagents/` folder) makes a child invisible to
  * the picker. This module owns the header, so every launch transport gets the
  * same discoverable file and the same parent link.
+ *
+ * Ownership is deliberately conservative. A header carries the Task that
+ * created it, and only a matching Task continues a session in place. Every
+ * other source is copied to a new file with a new id; the source is never
+ * rewritten, re-parented, or reused by id. That keeps a child, a sibling, the
+ * Parent, or a legacy file from being adopted into a history it does not own.
  */
 
-/** Pi's current session file format version (session-manager.ts). */
-export const SESSION_VERSION = 3;
+/** Re-exported for tests and callers; the format belongs to Pi. */
+export const SESSION_VERSION = CURRENT_SESSION_VERSION;
 
-export interface SessionHeader {
-	type: "session";
-	version: number;
-	id: string;
-	timestamp: string;
-	cwd: string;
-	parentSession?: string;
-	[key: string]: unknown;
+/** The part of a child header pi-attach adds. Pi ignores unknown header keys. */
+export interface PiAttachSessionHeader extends SessionHeader {
+	piAttach?: {
+		taskId?: string;
+	};
 }
 
 export interface PrepareChildSessionOptions {
@@ -31,6 +36,8 @@ export interface PrepareChildSessionOptions {
 	parentSessionFile?: string;
 	/** The child's working directory, recorded in its header. */
 	cwd: string;
+	/** The Task that owns this child session. Resume only continues a match. */
+	taskId: string;
 	/** Continue this file instead of creating a new session. */
 	resumeSessionFile?: string;
 	/** Injectable clock and id for tests. */
@@ -41,18 +48,18 @@ export interface PrepareChildSessionOptions {
 export interface PreparedChildSession {
 	/** The file to pass to `pi --session`. */
 	file: string;
-	/** True when the child continues history rather than starting a new session. */
-	resumed: boolean;
-	/** True when a new file was written by this call. */
+	/** True when this call created the file, so a failed launch may remove it. */
 	created: boolean;
-	/** The original file when a resume was moved or forked. */
+	/** The original file when a resume was copied or forked. */
 	source?: string;
 	/** Human-readable reason a new file was chosen, for diagnostics. */
 	note?: string;
+	/** True when the session has no recorded system prompt and needs the agent's. */
+	needsPrompt: boolean;
 }
 
 /** Parse the first JSONL entry of a session file. */
-export function readSessionHeader(file: string): SessionHeader {
+export function readSessionHeader(file: string): PiAttachSessionHeader {
 	const text = readHeaderLine(file);
 	const newline = text.indexOf("\n");
 	const line = newline === -1 ? text : text.slice(0, newline);
@@ -67,25 +74,144 @@ export function readSessionHeader(file: string): SessionHeader {
 	return entry;
 }
 
-export function isSessionHeader(value: unknown): value is SessionHeader {
+export function isSessionHeader(value: unknown): value is PiAttachSessionHeader {
 	if (typeof value !== "object" || value === null) return false;
 	const record = value as Record<string, unknown>;
-	return record.type === "session" && typeof record.id === "string";
+	return record.type === "session" && typeof record.id === "string" && record.id.length > 0;
+}
+
+/** The Task recorded in a header, when the file was written by pi-attach. */
+export function readPiAttachTaskId(header: SessionHeader): string | undefined {
+	const value = (header as PiAttachSessionHeader).piAttach;
+	if (typeof value !== "object" || value === null) return undefined;
+	const taskId = (value as Record<string, unknown>).taskId;
+	return typeof taskId === "string" && taskId ? taskId : undefined;
 }
 
 /**
- * Resolve the file a child should run, creating, adopting, or forking as
- * needed. The returned file always lives directly in `sessionDir`, so Pi can
- * discover it, and its header points at `parentSessionFile` whenever one is
- * available.
+ * True when `file` is the Parent session. A child's `/resume` can select the
+ * Parent because they share a session directory; treating that file as the
+ * child's session would write a `parentSession` self-link or re-parent the
+ * real Parent, so launchers filter it out before recording a Task session.
+ */
+export function isParentSessionFile(file: string, parentSessionFile: string | undefined): boolean {
+	if (!parentSessionFile) return false;
+	return canonicalPath(file) === canonicalPath(parentSessionFile);
+}
+
+/**
+ * True when a Task's recorded session has at least one entry beyond the header.
+ * Pi itself only creates a file once a user or assistant message exists, but
+ * pi-attach pre-creates a header so the child can be passed with `--session`.
+ * A header-only file is not resumable: it has no conversation or agent prompt.
+ */
+export function isSessionInitialized(file: string): boolean {
+	try {
+		let header = true;
+		let initialized = false;
+		forEachLine(file, (line) => {
+			if (header) {
+				header = false;
+				return true;
+			}
+			if (!line.trim()) return true;
+			try {
+				const entry = JSON.parse(line) as Record<string, unknown>;
+				// Pi writes the system message before the first user turn, so any
+				// message entry means the child actually initialized the session.
+				if (entry?.type === "message") {
+					initialized = true;
+					return false;
+				}
+			} catch {
+				// A trailing partial write is not an entry.
+			}
+			return true;
+		});
+		return initialized;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * True when a session has no persisted system message. Genuine Pi sessions
+ * record their structured system prompt as the first message; a header-only
+ * file or a pre-prompt legacy session does not. A launched child needs
+ * `--append-system-prompt` in that case, or it resumes as a default Pi with no
+ * agent prompt.
+ */
+export function sessionNeedsAgentPrompt(file: string): boolean {
+	try {
+		let header = true;
+		let found = false;
+		forEachLine(
+			file,
+			(line) => {
+				if (header) {
+					header = false;
+					return true;
+				}
+				if (!line.trim()) return true;
+				try {
+					const entry = JSON.parse(line) as Record<string, unknown>;
+					const message = entry?.message;
+					if (entry?.type === "message" && typeof message === "object" && message !== null && (message as Record<string, unknown>).role === "system") {
+						found = true;
+						return false;
+					}
+				} catch {
+					// Ignore a partial line; the next entry decides.
+				}
+				return true;
+			},
+			// The prompt is written before conversation, so this only bounds a
+			// pathological file. If it is not found in the prefix, appending the
+			// prompt is the safer choice.
+			4 * 1024 * 1024,
+		);
+		return !found;
+	} catch {
+		return true;
+	}
+}
+
+/**
+ * Remove a session this launcher created if it never received an entry.
+ * Called only after the child is gone, and only for a file whose header still
+ * names this Task. A source session is never deleted.
+ */
+export function discardEmptySession(file: string | undefined, taskId: string): boolean {
+	if (!file) return false;
+	try {
+		const header = readSessionHeader(file);
+		if (readPiAttachTaskId(header) !== taskId) return false;
+		const before = fs.statSync(file);
+		if (isSessionInitialized(file)) return false;
+		const after = fs.statSync(file);
+		// A writer may have appended between the scan and the unlink. Leave it
+		// alone rather than deleting a session that just became real.
+		if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) return false;
+		fs.rmSync(file, { force: true });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Resolve the file a child should run, creating or safely copying as needed.
+ * The returned file always lives directly in `sessionDir`, so Pi can discover
+ * it, and its header points at `parentSessionFile` whenever one is available.
  *
- * - A new Task creates an empty header with the Parent link.
- * - A resume under the same Parent continues in place.
- * - A legacy child (no `parentSession`) is copied into the Parent's directory
- *   and linked, leaving the old file for snapshots that still reference it.
- * - A child spawned by a different Parent is forked into a new file. Appending
- *   to the old file would interleave two histories, exactly the case Pi's own
- *   `/fork` creates when the Parent is cloned.
+ * - A new Task creates an empty header with the Parent link and Task marker.
+ * - A resume continues in place only when the marker names this Task and the
+ *   header already links to the same Parent.
+ * - A legacy child (no marker, no Parent link) is copied to a new id,
+ *   leaving the old file for snapshots that still reference it.
+ * - A session owned by another Parent is copied to a new id. A marker for
+ *   another Task, the Parent itself, or a same-Parent file with no marker is
+ *   refused: it may be a sibling, and adopting it would merge two histories.
  */
 export function prepareChildSession(options: PrepareChildSessionOptions): PreparedChildSession {
 	const sessionDir = path.resolve(options.sessionDir);
@@ -93,186 +219,156 @@ export function prepareChildSession(options: PrepareChildSessionOptions): Prepar
 	const parentSessionFile = options.parentSessionFile ? path.resolve(options.parentSessionFile) : undefined;
 	const now = options.now ?? (() => new Date());
 	const newId = options.newId ?? (() => crypto.randomUUID());
+	if (!options.taskId) throw new Error("A child session needs a Task id.");
 
 	if (!options.resumeSessionFile) {
-		const file = writeSession(sessionDir, { cwd: options.cwd, parentSessionFile, now, newId });
-		return { file, resumed: false, created: true };
+		const file = writeSession(sessionDir, { cwd: options.cwd, parentSessionFile, taskId: options.taskId, now, newId });
+		return { file, created: true, needsPrompt: true };
 	}
 
 	const source = path.resolve(options.resumeSessionFile);
 	if (!fs.existsSync(source)) throw new Error(`The child session file is missing: ${source}`);
 	const header = readSessionHeader(source);
-	const owner = typeof header.parentSession === "string" ? path.resolve(header.parentSession) : undefined;
-	const inPlace = path.dirname(source) === sessionDir;
+	const sourcePath = canonicalPath(source);
+	const parentPath = parentSessionFile ? canonicalPath(parentSessionFile) : undefined;
 
-	if (owner === parentSessionFile) {
-		if (inPlace) return { file: source, resumed: true, created: false };
-		const adopted = adoptSession(source, sessionDir, header, { parentSessionFile, now, newId });
-		return {
-			file: adopted.file,
-			resumed: true,
-			created: false,
-			source,
-			note: adopted.forked
-				? "forked the session because it belongs to another Parent"
-				: "copied the session into the Parent's session directory",
-		};
+	if (parentPath && sourcePath === parentPath) {
+		throw new Error("Refusing to resume the Parent session as its own child.");
+	}
+	const parentHeader = parentSessionFile ? readHeaderIfPresent(parentSessionFile) : undefined;
+	if (parentHeader && header.id === parentHeader.id) {
+		throw new Error("Refusing to resume a copy of the Parent session as its own child.");
 	}
 
-	if (owner === undefined) {
-		if (inPlace) {
-			if (parentSessionFile) rewriteHeader(source, { ...header, parentSession: parentSessionFile });
-			return { file: source, resumed: true, created: false, source };
-		}
-		const adopted = adoptSession(source, sessionDir, header, { parentSessionFile, now, newId });
-		return {
-			file: adopted.file,
-			resumed: true,
-			created: false,
-			source,
-			note: adopted.forked
-				? "forked the session because its copy belongs to another Parent"
-				: parentSessionFile
-					? "linked a legacy child session to its Parent"
-					: "copied a legacy child session into the discoverable directory",
-		};
+	const marker = readPiAttachTaskId(header);
+	if (marker && marker !== options.taskId) {
+		throw new Error(`Refusing to resume a session owned by another Task (${marker}).`);
 	}
 
-	// The session belongs to another Parent. Fork it so this Parent's
-	// continuation does not interleave with the original history.
-	const file = forkSession(source, sessionDir, header, { parentSessionFile, now, newId });
+	const owner = typeof header.parentSession === "string" && header.parentSession.trim() ? canonicalPath(header.parentSession) : undefined;
+	const ownerIsParent = Boolean(owner && parentPath && owner === parentPath);
+	const inPlace = path.dirname(sourcePath) === canonicalPath(sessionDir);
+
+	if (marker === options.taskId && inPlace && (ownerIsParent || (!parentPath && !owner))) {
+		return { file: source, created: false, needsPrompt: sessionNeedsAgentPrompt(source) };
+	}
+
+	if (!marker && inPlace && ownerIsParent && parentPath) {
+		throw new Error("Refusing to adopt a session that pi-attach did not create for this Task.");
+	}
+
+	const copy = copySession(source, sessionDir, header, {
+		cwd: options.cwd,
+		parentSessionFile,
+		taskId: options.taskId,
+		now,
+		newId,
+	});
 	return {
-		file,
-		resumed: true,
-		created: false,
+		file: copy,
+		created: true,
 		source,
-		note: "forked the session because it belongs to another Parent",
+		note: noteFor(owner, ownerIsParent, Boolean(parentPath)),
+		needsPrompt: sessionNeedsAgentPrompt(copy),
 	};
+}
+
+function noteFor(owner: string | undefined, ownerIsParent: boolean, hasParent: boolean): string {
+	if (ownerIsParent) return "copied the session into the Parent's session directory";
+	if (!owner) {
+		return hasParent
+			? "copied a legacy child session into the Parent's session directory"
+			: "copied a parentless child session into the discoverable session directory";
+	}
+	return "forked a session that belongs to another Parent";
 }
 
 function writeSession(
 	dir: string,
-	options: { cwd: string; parentSessionFile?: string; now: () => Date; newId: () => string },
+	options: { cwd: string; parentSessionFile?: string; taskId: string; now: () => Date; newId: () => string },
 ): string {
-	const id = options.newId();
+	const id = safeId(options.newId());
 	const timestamp = options.now().toISOString();
-	const header: SessionHeader = {
+	const header: PiAttachSessionHeader = {
 		type: "session",
-		version: SESSION_VERSION,
+		version: CURRENT_SESSION_VERSION,
 		id,
 		timestamp,
 		cwd: path.resolve(options.cwd),
+		piAttach: { taskId: options.taskId },
 	};
 	if (options.parentSessionFile) header.parentSession = path.resolve(options.parentSessionFile);
-	const file = path.join(dir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+	const file = path.join(dir, fileName(timestamp, id));
 	writeExclusive(file, `${JSON.stringify(header)}\n`);
 	return file;
 }
 
 /**
- * Give a legacy session a home Pi can discover, reusing an existing copy with
- * the same id instead of duplicating it on every resume.
+ * Copy a session into a fresh file with a fresh id. The source is only read,
+ * so a live writer or a stale snapshot can never lose an append to a rename.
  */
-function adoptSession(
+function copySession(
 	source: string,
 	dir: string,
-	header: SessionHeader,
-	options: { parentSessionFile?: string; now: () => Date; newId: () => string },
-): { file: string; forked: boolean } {
-	const existing = findSessionById(dir, header.id);
-	if (existing) {
-		const existingHeader = readSessionHeader(existing);
-		const existingOwner = typeof existingHeader.parentSession === "string" ? path.resolve(existingHeader.parentSession) : undefined;
-		const wanted = options.parentSessionFile ? path.resolve(options.parentSessionFile) : undefined;
-		if (existingOwner === wanted) return { file: existing, forked: false };
-		if (existingOwner === undefined) {
-			if (wanted) rewriteHeader(existing, { ...existingHeader, parentSession: wanted });
-			return { file: existing, forked: false };
-		}
-		// The copied session already belongs to another Parent; fork its latest
-		// content rather than re-parenting a history that Parent may still use.
-		return {
-			file: forkSession(existing, dir, existingHeader, { parentSessionFile: wanted, now: options.now, newId: options.newId }),
-			forked: true,
-		};
-	}
-
-	const next: SessionHeader = { ...header };
-	if (options.parentSessionFile) next.parentSession = path.resolve(options.parentSessionFile);
-	else delete next.parentSession;
-	return { file: copySession(source, dir, next, options.now), forked: false };
-}
-
-function forkSession(
-	source: string,
-	dir: string,
-	header: SessionHeader,
-	options: { parentSessionFile?: string; now: () => Date; newId: () => string },
+	header: PiAttachSessionHeader,
+	options: { cwd: string; parentSessionFile?: string; taskId: string; now: () => Date; newId: () => string },
 ): string {
-	const id = options.newId();
+	const id = safeId(options.newId());
 	const timestamp = options.now().toISOString();
-	const next: SessionHeader = {
+	const next: PiAttachSessionHeader = {
 		...header,
 		id,
 		timestamp,
-		parentSession: options.parentSessionFile ? path.resolve(options.parentSessionFile) : undefined,
+		version: typeof header.version === "number" ? header.version : CURRENT_SESSION_VERSION,
+		cwd: path.resolve(options.cwd),
+		piAttach: { taskId: options.taskId },
 	};
-	if (!next.parentSession) delete next.parentSession;
-	const file = path.join(dir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+	if (options.parentSessionFile) next.parentSession = path.resolve(options.parentSessionFile);
+	else delete next.parentSession;
+	const file = path.join(dir, fileName(timestamp, id));
 	writeExclusive(file, serializeWithHeader(source, next));
 	return file;
 }
 
-function copySession(source: string, dir: string, header: SessionHeader, now: () => Date): string {
-	const timestamp = header.timestamp || now().toISOString();
-	const file = path.join(dir, `${timestamp.replace(/[:.]/g, "-")}_${header.id}.jsonl`);
-	writeExclusive(file, serializeWithHeader(source, header));
-	return file;
-}
-
-/** The new header followed by every non-header entry from `source`. */
-function serializeWithHeader(source: string, header: SessionHeader): string {
-	const text = readFileText(source);
-	const newline = text.indexOf("\n");
-	const rest = newline === -1 ? "" : text.slice(newline + 1);
+/** The new header followed by every complete entry from `source`. */
+function serializeWithHeader(source: string, header: PiAttachSessionHeader): string {
+	const text = fs.readFileSync(source, "utf-8");
+	const lines = text.split("\n");
+	lines.shift();
+	while (lines.length > 0 && !lines[lines.length - 1]!.trim()) lines.pop();
+	// A concurrent append can leave a partial final line. Keep only entries that
+	// parse; the source still has the original if this was a live writer.
+	while (lines.length > 0) {
+		try {
+			JSON.parse(lines[lines.length - 1]!);
+			break;
+		} catch {
+			lines.pop();
+		}
+	}
+	const rest = lines.map((line) => `${line}\n`).join("");
 	return `${JSON.stringify(header)}\n${rest}`;
 }
 
-function rewriteHeader(file: string, header: SessionHeader): void {
-	const text = readFileText(file);
-	const newline = text.indexOf("\n");
-	const rest = newline === -1 ? "" : text.slice(newline + 1);
-	const next = `${JSON.stringify(header)}\n${rest}`;
-	const temp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`);
-	fs.writeFileSync(temp, next, { encoding: "utf-8", mode: 0o600 });
-	fs.renameSync(temp, file);
-}
-
-function findSessionById(dir: string, id: string): string | undefined {
-	let entries: fs.Dirent[];
+function readHeaderIfPresent(file: string): PiAttachSessionHeader | undefined {
 	try {
-		entries = fs.readdirSync(dir, { withFileTypes: true });
+		return readSessionHeader(file);
 	} catch {
 		return undefined;
 	}
-	for (const entry of entries) {
-		if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-		const file = path.join(dir, entry.name);
-		try {
-			if (readSessionHeader(file).id === id) return file;
-		} catch {
-			// Not a session; ignore it, as Pi's discovery does.
-		}
-	}
-	return undefined;
+}
+
+function fileName(timestamp: string, id: string): string {
+	return `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`;
+}
+
+function safeId(id: string): string {
+	if (!/^[A-Za-z0-9._-]+$/.test(id)) throw new Error(`Unsafe session id: ${id}`);
+	return id;
 }
 
 function writeExclusive(file: string, contents: string): void {
 	fs.writeFileSync(file, contents, { encoding: "utf-8", mode: 0o600, flag: "wx" });
-}
-
-function readFileText(file: string): string {
-	return fs.readFileSync(file, "utf-8");
 }
 
 const MAX_HEADER_BYTES = 1024 * 1024;
@@ -301,4 +397,46 @@ function readHeaderLine(file: string): string {
 	} finally {
 		fs.closeSync(fd);
 	}
+}
+
+/**
+ * Stream JSONL lines without loading a large session. `visit` returns false to
+ * stop early. `maxBytes` bounds a scan that never finds what it is looking for.
+ */
+function forEachLine(file: string, visit: (line: string) => boolean, maxBytes = Number.POSITIVE_INFINITY): void {
+	const fd = fs.openSync(file, "r");
+	const decoder = new StringDecoder("utf-8");
+	let buffer = "";
+	let total = 0;
+	try {
+		for (;;) {
+			const chunk = Buffer.allocUnsafe(64 * 1024);
+			const read = fs.readSync(fd, chunk, 0, chunk.length, null);
+			if (read === 0) break;
+			total += read;
+			buffer += decoder.write(chunk.subarray(0, read));
+			let newline = buffer.indexOf("\n");
+			while (newline !== -1) {
+				const line = buffer.slice(0, newline);
+				buffer = buffer.slice(newline + 1);
+				if (!visit(line)) return;
+				newline = buffer.indexOf("\n");
+			}
+			if (total >= maxBytes) return;
+		}
+		buffer += decoder.end();
+		if (buffer) visit(buffer);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function canonicalPath(file: string): string {
+	let resolved: string;
+	try {
+		resolved = fs.realpathSync.native(file);
+	} catch {
+		resolved = path.resolve(file);
+	}
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
