@@ -12,6 +12,7 @@ import {
 	SESSION_GUARD_OWN_ENV,
 	SESSION_GUARD_PARENT_ENV,
 	SESSION_GUARD_TASK_ENV,
+	evaluateParentSessionSwitch,
 	evaluateSessionSwitch,
 	registerSessionGuard,
 	sessionGuardExtensionPath,
@@ -73,18 +74,18 @@ test("the guard allows /new, own sessions and own forks", () => {
 	try {
 		const parent = path.join(dir, "parent.jsonl");
 		const child = path.join(dir, "child.jsonl");
-		const fresh = path.join(dir, "fresh.jsonl");
 		const fork = path.join(dir, "fork.jsonl");
+		const forkOfFork = path.join(dir, "fork-of-fork.jsonl");
 		writeSession(parent, { id: "parent" });
 		writeSession(child, { id: "child", parentSession: parent, taskId: "sa-child" });
-		writeSession(fresh, { id: "fresh" });
 		writeSession(fork, { id: "fork", parentSession: child });
+		writeSession(forkOfFork, { id: "fork-of-fork", parentSession: fork });
 		const base = environment({ parentSessionFile: parent, taskId: "sa-child", ownSessionFile: child });
 
 		assert.deepEqual(evaluateSessionSwitch(undefined, base), { allow: true });
 		assert.deepEqual(evaluateSessionSwitch(child, base), { allow: true });
-		assert.deepEqual(evaluateSessionSwitch(fresh, base), { allow: true });
 		assert.deepEqual(evaluateSessionSwitch(fork, base), { allow: true });
+		assert.deepEqual(evaluateSessionSwitch(forkOfFork, base), { allow: true });
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
@@ -120,31 +121,92 @@ test("the guard blocks the Parent, a Parent copy, marked siblings and same-Paren
 	}
 });
 
-test("a manifest catches a live sibling whose /new session has no ownership marker", () => {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-guard-manifest-"));
+test("the guard refuses unowned roots, other Parents' sessions, lateral /new files and unreadable headers", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-guard-unowned-"));
 	try {
 		const parent = path.join(dir, "parent.jsonl");
 		const child = path.join(dir, "child.jsonl");
-		const siblingRoot = path.join(dir, "sibling-new-root.jsonl");
+		const fresh = path.join(dir, "fresh.jsonl");
+		const otherParent = path.join(dir, "other-parent.jsonl");
+		const otherChild = path.join(dir, "other-child.jsonl");
+		const lateral = path.join(dir, "lateral-new.jsonl");
+		const unreadable = path.join(dir, "unreadable.jsonl");
 		writeSession(parent, { id: "parent" });
 		writeSession(child, { id: "child", parentSession: parent, taskId: "sa-child" });
-		writeSession(siblingRoot, { id: "sibling-new-root" });
+		writeSession(fresh, { id: "fresh" });
+		writeSession(otherParent, { id: "other-parent" });
+		writeSession(otherChild, { id: "other-child", parentSession: otherParent, taskId: "sa-other" });
+		writeSession(lateral, { id: "lateral", parentSession: otherChild });
+		fs.writeFileSync(unreadable, "{not json}\n");
+		const base = environment({ parentSessionFile: parent, taskId: "sa-child", ownSessionFile: child });
+
+		for (const [target, reason] of [
+			[fresh, /not created by this Subagent/],
+			[otherParent, /not created by this Subagent/],
+			[otherChild, /another live Subagent/],
+			[lateral, /another live Subagent/],
+			[unreadable, /not created by this Subagent/],
+		] as const) {
+			const decision = evaluateSessionSwitch(target, base);
+			assert.equal(decision.allow, false, target);
+			if (!decision.allow) assert.match(decision.reason, reason);
+		}
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a live manifest is checked before an unreadable header is allowed", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-guard-unreadable-"));
+	try {
+		const parent = path.join(dir, "parent.jsonl");
+		const child = path.join(dir, "child.jsonl");
+		const live = path.join(dir, "live.jsonl");
+		const ownRoot = path.join(dir, "own-new-root.jsonl");
+		writeSession(parent, { id: "parent" });
+		writeSession(child, { id: "child", parentSession: parent, taskId: "sa-child" });
+		fs.writeFileSync(live, "partial header without a newline");
+		writeSession(ownRoot, { id: "own-new-root" });
 		const manifest = path.join(dir, "manifest.json");
 		fs.writeFileSync(
 			manifest,
-			`${JSON.stringify({ pid: 1, parentSessionFile: parent, sessions: [{ file: siblingRoot, taskId: "sa-sibling" }] })}\n`,
+			`${JSON.stringify({
+				pid: 1,
+				parentSessionFile: parent,
+				sessions: [
+					{ file: live, taskId: "sa-sibling" },
+					{ file: ownRoot, taskId: "sa-child" },
+				],
+			})}\n`,
 		);
+		const base = environment({ parentSessionFile: parent, taskId: "sa-child", ownSessionFile: child, manifests: [manifest] });
 
-		// The header alone cannot tell a root /new file apart from any other root.
-		assert.deepEqual(evaluateSessionSwitch(siblingRoot, environment({ parentSessionFile: parent, taskId: "sa-child", ownSessionFile: child })), {
-			allow: true,
-		});
-		const decision = evaluateSessionSwitch(
-			siblingRoot,
-			environment({ parentSessionFile: parent, taskId: "sa-child", ownSessionFile: child, manifests: [manifest] }),
-		);
-		assert.equal(decision.allow, false);
+		const decision = evaluateSessionSwitch(live, base);
+		assert.equal(decision.allow, false, "the manifest protects a file whose header cannot be read");
 		if (!decision.allow) assert.match(decision.reason, /another live Subagent/);
+		assert.deepEqual(evaluateSessionSwitch(ownRoot, base), { allow: true }, "the manifest names this child's own /new session");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("the Parent refuses /resume on a live, held, or viewer session but allows a finished one", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-parent-guard-"));
+	try {
+		const live = path.join(dir, "live.jsonl");
+		const held = path.join(dir, "held.jsonl");
+		const viewer = path.join(dir, "viewer.jsonl");
+		const finished = path.join(dir, "finished.jsonl");
+		for (const file of [live, held, viewer, finished]) writeSession(file, { id: path.basename(file, ".jsonl") });
+		const busy = [live, held, viewer];
+
+		for (const target of busy) {
+			const decision = evaluateParentSessionSwitch(target, { busySessionFiles: busy });
+			assert.equal(decision.allow, false, target);
+			if (!decision.allow) assert.match(decision.reason, /two writers/);
+		}
+		assert.deepEqual(evaluateParentSessionSwitch(finished, { busySessionFiles: busy }), { allow: true });
+		assert.deepEqual(evaluateParentSessionSwitch(undefined, { busySessionFiles: busy }), { allow: true });
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
@@ -212,14 +274,25 @@ test("a real Pi RPC child cancels unsafe switches at session_before_switch, even
 	const child = path.join(dir, "child.jsonl");
 	const sibling = path.join(dir, "sibling.jsonl");
 	const siblingRoot = path.join(dir, "sibling-new-root.jsonl");
+	const unownedRoot = path.join(dir, "unowned-root.jsonl");
+	const unreadable = path.join(dir, "unreadable.jsonl");
 	writeSession(parent, { id: "parent" });
 	writeSession(child, { id: "child", parentSession: parent, taskId: "sa-child" });
 	writeSession(sibling, { id: "sibling", parentSession: parent, taskId: "sa-sibling" });
 	writeSession(siblingRoot, { id: "sibling-new-root" });
+	writeSession(unownedRoot, { id: "unowned-root" });
+	fs.writeFileSync(unreadable, "{not json}\n");
 	const manifest = path.join(dir, "manifest.json");
 	fs.writeFileSync(
 		manifest,
-		`${JSON.stringify({ pid: 1, parentSessionFile: parent, sessions: [{ file: siblingRoot, taskId: "sa-sibling" }] })}\n`,
+		`${JSON.stringify({
+			pid: 1,
+			parentSessionFile: parent,
+			sessions: [
+				{ file: siblingRoot, taskId: "sa-sibling" },
+				{ file: unreadable, taskId: "sa-sibling" },
+			],
+		})}\n`,
 	);
 
 	const cli = path.join(path.dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))), "bundle", "cli.js");
@@ -323,11 +396,25 @@ test("a real Pi RPC child cancels unsafe switches at session_before_switch, even
 		const rootSwitch = await send({ type: "switch_session", sessionPath: siblingRoot });
 		assert.equal((rootSwitch.data as Record<string, unknown>)?.cancelled, true, "a live /new sibling from the manifest is cancelled");
 
+		const unownedSwitch = await send({ type: "switch_session", sessionPath: unownedRoot });
+		assert.equal((unownedSwitch.data as Record<string, unknown>)?.cancelled, true, "an unowned root session is cancelled");
+
+		const unreadableSwitch = await send({ type: "switch_session", sessionPath: unreadable });
+		assert.equal(
+			(unreadableSwitch.data as Record<string, unknown>)?.cancelled,
+			true,
+			"a file whose header cannot be read is refused, and the live manifest is checked first",
+		);
+
 		const fresh = await send({ type: "new_session" });
 		assert.equal((fresh.data as Record<string, unknown>)?.cancelled, false, "/new still works");
 		const replacement = await state();
 		assert.ok(replacement && replacement !== child, "Pi moved to a new session file");
 		assert.equal(path.dirname(replacement!), dir);
+
+		const ownNew = await send({ type: "switch_session", sessionPath: replacement });
+		assert.equal((ownNew.data as Record<string, unknown>)?.cancelled, false, "the child's own /new session is remembered and allowed");
+		assert.equal(await state(), replacement);
 
 		const back = await send({ type: "switch_session", sessionPath: child });
 		assert.equal((back.data as Record<string, unknown>)?.cancelled, false, "switching back to the child's own session is valid");

@@ -235,6 +235,57 @@ test("a launch that fails before spawning removes its header-only session", () =
 	}
 });
 
+test("a preparation failure settles once instead of touching a not-yet-defined cleanup", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-prepare-fail-"));
+	const sessions = join(root, "sessions");
+	mkdirSync(sessions, { recursive: true });
+	const parent = join(sessions, "parent.jsonl");
+	writeFileSync(parent, `${JSON.stringify({ type: "session", version: 3, id: "parent", timestamp: new Date().toISOString(), cwd: root })}\n`);
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => {
+			throw new Error("the launcher must not spawn after a prepare failure");
+		}) as never,
+	});
+	const events: string[] = [];
+
+	try {
+		// A missing resume source makes prepareChildSession throw before the
+		// prepared-file variables are assigned; finish() still runs its cleanup.
+		const handle = launcher.launch({
+			...requestBase(root),
+			sessionDir: join(sessions, "subagents"),
+			sessionFileDir: sessions,
+			parentSessionFile: parent,
+			resumeSessionFile: join(sessions, "missing.jsonl"),
+			emit: (event) => events.push(event.kind),
+		});
+		handle.stop();
+		assert.deepEqual(events, ["failed"], "the prepare failure settles exactly once");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a spawn error followed by an exit settles the Task once", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-double-settle-"));
+	const fake = new FakeChild();
+	const events: string[] = [];
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+	});
+
+	try {
+		launcher.launch({ ...requestBase(root), emit: (event) => events.push(event.kind) });
+		fake.emit("error", new Error("spawn failed"));
+		fake.emit("exit", 1, null);
+		assert.deepEqual(events, ["failed"], "the error and the exit do not settle twice");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("a spawn failure removes a non-empty prepared copy, not just a header", () => {
 	const root = mkdtempSync(join(tmpdir(), "pi-attach-rpc-copy-orphan-"));
 	const sessions = join(root, "sessions");

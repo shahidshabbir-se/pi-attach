@@ -168,7 +168,24 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				request.emit(event);
 			};
 
+			/**
+			 * Remove a prepared file no child ever wrote to; a changed file is
+			 * kept (an empty new header is still removed) so real transcripts stay.
+			 * Declared before `finish` (function declarations are hoisted) because a
+			 * preparation failure reaches `finish` before this line would run if this
+			 * were a `const`.
+			 */
+			function discardPreparedSession(): void {
+				if (!preparedSessionCreated) return;
+				preparedSessionCreated = false;
+				if (discardUnusedSession(preparedSessionFile, request.task.id, preparedSessionStat)) return;
+				discardEmptySession(preparedSessionFile, request.task.id);
+			}
+
 			const finish = (event: ChildEvent) => {
+				// Settlement is once-only. A preparation failure, a spawn error and
+				// an exit can all race to report the same launch; only the first may
+				// emit, clean up, or settle the file.
 				if (settled || stopped) return;
 				settled = true;
 				for (const timer of stopTimers) clearTimeout(timer);
@@ -439,17 +456,6 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 					}
 				}
 				send({ type: "extension_ui_response", id, ...response });
-			};
-
-			/**
-			 * Remove a prepared file no child ever wrote to; a changed file is
-			 * kept (an empty new header is still removed) so real transcripts stay.
-			 */
-			const discardPreparedSession = (): void => {
-				if (!preparedSessionCreated) return;
-				preparedSessionCreated = false;
-				if (discardUnusedSession(preparedSessionFile, request.task.id, preparedSessionStat)) return;
-				discardEmptySession(preparedSessionFile, request.task.id);
 			};
 
 			let proc: ChildProcess;

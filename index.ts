@@ -19,7 +19,7 @@ import { TerminalHandoff } from "./src/pty-handoff.ts";
 import { createPtyRuntime, type PtyRuntime } from "./src/pty-runtime.ts";
 import { replayTasks } from "./src/replay.ts";
 import { isSessionInitialized, ownershipIssueMessage, sessionOwnershipIssue } from "./src/session-tree.ts";
-import { removeSessionGuardManifest, sessionGuardManifestPath, writeSessionGuardManifest } from "./src/session-guard.ts";
+import { removeSessionGuardManifest, evaluateParentSessionSwitch, sessionGuardManifestPath, writeSessionGuardManifest } from "./src/session-guard.ts";
 import { createScreenSwap } from "./src/screen-swap.ts";
 import { createAttachedTranscript } from "./src/transcript-view.ts";
 import { agentLabel, agentListHint, agentListLayout, agentListLines, pickerLine, deliveryHeadline, launchLine, usageLine, type AgentRow, type RenderEnv } from "./src/render.ts";
@@ -476,6 +476,27 @@ export default function (pi: ExtensionAPI) {
 		});
 		refreshSessionGuard();
 		return registry;
+	};
+
+	/**
+	 * Sessions a live, held, or reopened child still writes. The Parent shares
+	 * its session directory with them, so its own `/resume` can select one.
+	 * A running or queued Task covers RPC children; an alive terminal covers a
+	 * PTY child held across settlement; an alive viewer covers a finished Task
+	 * reopened in a real Pi TUI. Prepared files close the pre-spawn window.
+	 */
+	const busyChildSessionFiles = (): string[] => {
+		const files = new Set<string>();
+		const add = (file: string | undefined) => {
+			if (file) files.add(file);
+		};
+		for (const task of registry?.all() ?? []) {
+			if (task.state === "running" || task.state === "queued") add(task.sessionFile);
+			if (ptyRuntime?.terminalFor(task.id)?.alive) add(task.sessionFile);
+			if (ptyRuntime?.reopenedFor(task.id)?.alive) add(task.sessionFile);
+		}
+		for (const file of preparedSessionFiles.values()) add(file);
+		return [...files];
 	};
 
 	/** Worktrees are opt-in per agent or per Task, and always subject to the kill switch. */
@@ -1482,6 +1503,22 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_tree", async (_event, ctx) => {
 		restore(ctx);
+	});
+
+	// The Parent's `/resume` lists its children too. Opening one while it is
+	// live, held, or open in a viewer would give that history two writers; a
+	// finished Task is safe to open. Pi fires this before replacing the session.
+	pi.on("session_before_switch", (event, ctx) => {
+		const decision = evaluateParentSessionSwitch(event.targetSessionFile, { busySessionFiles: busyChildSessionFiles() });
+		if (decision.allow) return;
+		if (ctx.mode === "tui") {
+			try {
+				ctx.ui.notify(decision.reason, "warning");
+			} catch {
+				// A notification must never turn a cancelled switch into a crash.
+			}
+		}
+		return { cancel: true };
 	});
 
 	pi.on("session_shutdown", async () => {
