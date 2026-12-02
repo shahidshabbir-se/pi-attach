@@ -213,6 +213,17 @@ function hintRows(plain: readonly string[]): string[] {
 	return [...plain.slice(top, bottom + 1), ...tail];
 }
 
+/** True only when the child's editor slot is visibly empty; unknown layouts fail closed. */
+export function screenHasEmptyEditor(lines: readonly string[]): boolean {
+	const plain = plainLines(lines);
+	const rules: number[] = [];
+	plain.forEach((line, index) => { if (isRuleRow(line)) rules.push(index); });
+	if (rules.length < 2 || screenHasExplicitDialog(lines)) return false;
+	const top = rules[rules.length - 2]!;
+	const bottom = rules[rules.length - 1]!;
+	return plain.slice(top + 1, bottom).every((line) => line.trim() === "");
+}
+
 /** Whether the child's keyboard-owning rows advertise `hint` or a picker header. */
 function screenShowsHint(plain: readonly string[], hint: RegExp): boolean {
 	return hintRows(plain).some(
@@ -499,6 +510,11 @@ export class PtyCompositeView implements Component {
 	 */
 	hasDismissibleOverlay(): boolean {
 		return screenHasDismissPrompt(this.lastFrame?.lines ?? []);
+	}
+
+	/** Whether Down can safely return focus to the Parent list. */
+	hasEmptyEditor(): boolean {
+		return screenHasEmptyEditor(this.lastFrame?.lines ?? []);
 	}
 
 	/** Whether a real dialog is open, excluding a running turn's interrupt hint. */

@@ -4,8 +4,9 @@ import { fileURLToPath } from "node:url";
 import { CustomEditor, SessionManager, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Key, Markdown, MouseRegion, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { BUILTIN_AGENTS, discoverAgents, formatRoster, resolveLimits, type AgentDefinition } from "./src/agents.ts";
-import { AGENT_MENTION_GUIDELINE, createAgentMentionProvider, expandBareAgentMention } from "./src/agent-mentions.ts";
+import { BUILTIN_AGENTS, discoverAgents, resolveLimits, type AgentDefinition } from "./src/agents.ts";
+import { createAgentMentionProvider, expandBareAgentMention } from "./src/agent-mentions.ts";
+import { TASK_PROMPT_SNIPPET, taskDescription, taskPromptGuidelines } from "./src/task-guidance.ts";
 import { loadConfig, resolveModel } from "./src/config.ts";
 import { inheritEnvironment, type TaskEnvironment } from "./src/environment.ts";
 import { isGitRepo, reapWorktrees, worktreeEnvironment } from "./src/worktree.ts";
@@ -1149,32 +1150,14 @@ export default function (pi: ExtensionAPI) {
 
 	// ------------------------------------------------------------------- tool
 
+	const taskAgents = discoverAgents();
 	pi.registerTool({
 		name: "task",
 		label: "Task",
 		renderShell: "self",
-		description: [
-			"Delegate one task to a background Subagent with its own context. Returns a handle immediately; the result arrives later as a follow-up message. Issue several calls for independent work in parallel.",
-			"",
-			"Available agents:",
-			formatRoster(discoverAgents(), (name) => modelLabel(name)),
-		].join("\n"),
-		promptSnippet: "Delegate a task to a background subagent and receive a handle",
-		promptGuidelines: [
-			"Use task to delegate a self-contained piece of work; it returns immediately and the result arrives later as a follow-up message.",
-			...(discoverAgents().some((agent) => agent.name.toLowerCase() === "explore")
-				? ["For broad codebase exploration likely to take more than three searches, use explore and specify the search breadth. For a known path or specific symbol, use direct tools."]
-				: []),
-			...(discoverAgents().some((agent) => agent.name.toLowerCase() === "web-researcher")
-				? ["For public pages, use a direct web-fetch tool when available. Otherwise use web-researcher, providing full URLs and the question. Use authenticated integrations for private resources."]
-				: []),
-			"Do not poll or re-delegate a task that is still running: wait for its follow-up message.",
-			"Issue several task calls when the work is independent; they run concurrently.",
-			"Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as \"Inspect ADR files\"; it labels the Task in the interface.",
-			"task's optional model argument takes a declared role such as \"fast\" or \"deep\"; omit it unless the Task genuinely needs a different model from the agent's configured one.",
-			"Pass isolate: true only when a Task writes files that must not land in the Parent's working tree; the Delivery then names the branch and how to merge it.",
-			AGENT_MENTION_GUIDELINE,
-		],
+		description: taskDescription(taskAgents, (name) => modelLabel(name)),
+		promptSnippet: TASK_PROMPT_SNIPPET,
+		promptGuidelines: taskPromptGuidelines(taskAgents),
 		parameters: Type.Object({
 			agent: Type.String({ description: "Name of the agent definition to run" }),
 			name: Type.Optional(Type.String({ description: "Short Title Case name for this Task, e.g. \"Inspect ADR files\"" })),
@@ -1399,6 +1382,14 @@ export default function (pi: ExtensionAPI) {
 			// second Esc stops a live child. Only the detach key's child-side
 			// handling is left in pty-composite.
 			if (compositeView && !navMode) {
+				// Down on the child's empty editor returns to the Parent list, just
+				// as it does from the Parent editor. Pickers and typed input keep it.
+				if (!isKeyRelease(data) && matchesKey(data, Key.down) && compositeView.hasEmptyEditor()) {
+					navMode = true;
+					selectViewed();
+					repaint();
+					return { consume: true };
+				}
 				if (isCompositeEscape(data, navMode)) {
 					const task = compositeTaskId ? registry?.get(compositeTaskId) : undefined;
 					const action = focusedChildEscapeAction(task?.state, compositeView.hasDismissibleOverlay(), compositeView.hasExplicitDialog());

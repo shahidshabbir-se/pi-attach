@@ -174,3 +174,22 @@ test("a launch card cannot attach after the Parent session has gone", async () =
 		TaskRegistry.prototype.get = originalGet;
 	}
 });
+
+test("the registered task tool carries the delegation triggers and direct-lookup guard", async () => {
+	const setup = await harness();
+	try {
+		const definition = setup.tools.task;
+		assert.match(definition.description, /before broad codebase exploration/i);
+		assert.match(definition.description, /find every caller of X/);
+		assert.match(definition.description, /single known path, one symbol lookup/i);
+		assert.match(definition.promptSnippet, /broad exploration/i);
+		assert.ok(
+			definition.promptGuidelines.some((guideline: string) => /before your first search or file read/i.test(guideline)),
+		);
+		assert.ok(
+			definition.promptGuidelines.some((guideline: string) => /If the user asks you to do it yourself/i.test(guideline)),
+		);
+	} finally {
+		await setup.shutdown();
+	}
+});

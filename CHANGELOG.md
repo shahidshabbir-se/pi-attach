@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.5] - 2026-11-30
+
+- Clarify `task` tool guidance for broad exploration and independent substantial work, while keeping simple lookups direct.
+- Press Down on an attached child's empty editor to focus the Parent Agent List without stopping the child. Child pickers and nonempty editors keep their keys; use the child's `/agents` picker to manage nested Tasks.
+
 ## [0.3.4] - 2026-11-30
 
 - Input ownership is decided by what is actually focused. Up/Down reach an attached child's own `/agents` picker, editor and autocomplete when the Parent Agent List is blurred, instead of moving the list behind them. Native `/resume` is recognised in both the Parent and an attached child, so its arrows and Enter stay with the picker and Esc closes the picker rather than stopping the Task or closing a finished viewer. The Agent List also treats a selector mounted in the editor slot as foreign focus, not as the editor.

@@ -13,10 +13,19 @@ import {
 	isAnswerableTerminalQuery,
 	PtyCompositeView,
 	screenHasDismissPrompt,
+	screenHasEmptyEditor,
 	screenHasExplicitDialog,
 } from "../src/pty-composite.ts";
 import { createXtermScreen, type PtyMirrorState, type ScreenFrame, type TerminalSize } from "../src/pty-mirror.ts";
 import { createScreenSwap } from "../src/screen-swap.ts";
+
+test("empty child editor permits returning to the parent list without stealing picker or typed input", () => {
+	const rule = "────────────────────────────";
+	assert.equal(screenHasEmptyEditor([rule, "", rule, "footer"]), true);
+	assert.equal(screenHasEmptyEditor([rule, "typed text", rule, "footer"]), false);
+	assert.equal(screenHasEmptyEditor([rule, "Subagents", "↑↓ navigate  enter select  escape/ctrl+c cancel", rule]), false);
+	assert.equal(screenHasEmptyEditor(["unknown layout"]), false);
+});
 
 test("the child is one contiguous viewport, including a blank first row", () => {
 	const session = new FakeSession();
