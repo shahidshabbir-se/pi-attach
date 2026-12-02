@@ -792,6 +792,41 @@ test("a reopen waits for the original child, and a viewer blocks a resumed child
 	}
 });
 
+test("a released mirror does not report the finished child as exited", { timeout: 10_000 }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-child-alive-"));
+	const spawned: FakePty[] = [];
+	const created = createPtyRuntime({
+		probe: () => undefined,
+		createScreen: () => new FakeScreen(),
+		spawnPty: () => {
+			const child = new FakePty();
+			spawned.push(child);
+			return child;
+		},
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		cols: 80,
+		rows: 24,
+	});
+	assert.ok("runtime" in created);
+	try {
+		assert.equal(created.runtime.childAlive("sa-pty"), false, "a Task that never spawned a child");
+		const handle = created.runtime.launcher.launch(request(dir));
+		await waitFor(() => (spawned.length === 1 ? true : undefined), "Task child spawn");
+		assert.equal(created.runtime.childAlive("sa-pty"), true);
+		// Stopping asks the process to go; the mirror may be released first, so a
+		// nested resume has to keep waiting on the process itself.
+		handle.stop();
+		assert.equal(created.runtime.childAlive("sa-pty"), true, "SIGTERM has not exited yet");
+		spawned[0]!.exit({ exitCode: 0 });
+		await waitFor(() => (created.runtime.childAlive("sa-pty") ? undefined : true), "child exit");
+		assert.equal(created.runtime.childAlive("sa-pty"), false);
+	} finally {
+		created.runtime.dispose();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 test("a finished Task without a session file cannot reopen as a real TUI", async () => {
 	const created = createPtyRuntime({ probe: () => undefined, createScreen: () => new FakeScreen() });
 	assert.ok("runtime" in created);

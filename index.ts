@@ -4,20 +4,24 @@ import { fileURLToPath } from "node:url";
 import { CustomEditor, SessionManager, UserMessageComponent, getMarkdownTheme, ToolExecutionComponent, createBashToolDefinition, createReadToolDefinition, createEditToolDefinition, createWriteToolDefinition, createFindToolDefinition, createGrepToolDefinition, createLsToolDefinition, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Key, Markdown, MouseRegion, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type Component, type KeyId } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { BUILTIN_AGENTS, discoverAgents, resolveLimits, type AgentDefinition } from "./src/agents.ts";
+import { BUILTIN_AGENTS, THINKING_LEVELS, discoverAgents, isThinkingLevel, resolveLimits, type AgentDefinition, type ThinkingLevel } from "./src/agents.ts";
 import { createAgentMentionProvider, expandBareAgentMention } from "./src/agent-mentions.ts";
 import { TASK_PROMPT_SNIPPET, taskDescription, taskPromptGuidelines } from "./src/task-guidance.ts";
 import { loadConfig, resolveModel } from "./src/config.ts";
+import { validateModelChoice } from "./src/model-choice.ts";
 import { inheritEnvironment, type TaskEnvironment } from "./src/environment.ts";
 import { isGitRepo, reapWorktrees, worktreeEnvironment } from "./src/worktree.ts";
-import { LedgerCache, ledgerPath, writeLedger, type LedgerTask } from "./src/ledger.ts";
-import { isKeyRelease, ListSelection } from "./src/keys.ts";
+import { isLiveLedgerTask, ledgerPath, ledgerView, LedgerCache, writeLedger, type LedgerTask } from "./src/ledger.ts";
+import { isKeyRelease, ListSelection, listStopAction, listUpAction } from "./src/keys.ts";
 import { createRpcLauncher, type DialogRequest, type DialogResponse } from "./src/rpc-child.ts";
 import { PtyAttachView, type PtySessionLike } from "./src/pty-attach.ts";
 import { AttachSwitch, focusedChildEscapeAction, isCompositeEscape, shouldCloseInlineView } from "./src/attach-switch.ts";
 import { PtyCompositeView, compositeChildRows, compositeReservedRows, type CompositeExitReason } from "./src/pty-composite.ts";
 import { TerminalHandoff } from "./src/pty-handoff.ts";
 import { createPtyRuntime, type PtyRuntime } from "./src/pty-runtime.ts";
+import { serveNestedControl, type NestedControlHost } from "./src/nested-control.ts";
+import { resumeFinishedNestedTask } from "./src/nested-resume.ts";
+import { nestedTargetKey } from "./src/nested-tasks.ts";
 import { replayTasks } from "./src/replay.ts";
 import { isSessionInitialized, ownershipIssueMessage, sessionOwnershipIssue } from "./src/session-tree.ts";
 import { removeSessionGuardManifest, evaluateParentSessionSwitch, sessionGuardManifestPath, writeSessionGuardManifest } from "./src/session-guard.ts";
@@ -40,6 +44,8 @@ interface TaskDetails {
 	prompt: string;
 	state: string;
 	sessionFile?: string;
+	model?: string;
+	reasoning?: ThinkingLevel;
 }
 
 interface ThemeLike {
@@ -110,6 +116,15 @@ export default function (pi: ExtensionAPI) {
 	let compositeView: PtyCompositeView | undefined;
 	/** The Task whose child is composited or reopened in an inline view. */
 	let compositeTaskId: string | undefined;
+	/** The nested Task the composited child was asked to open, if any. */
+	let compositeNestedId: string | undefined;
+	/** A nested Task to open as soon as the requested child composite exists. */
+	let pendingNestedRoute: { holderId: string; taskId: string } | undefined;
+	/** Child mode: true while the Parent's composite view is drawing this child. */
+	let embeddedListHidden = false;
+	let unsubscribeNestedControl: (() => void) | undefined;
+	/** Serializes nested view changes per owner, so a teardown cannot race a reopen. */
+	const nestedControlQueues = new Map<string, Promise<unknown>>();
 	/** Close the inline view from Parent navigation (the main row, for example). */
 	let compositeClose: ((reason?: CompositeExitReason) => void) | undefined;
 	/** Generation of the Attach operation whose view is still opening. */
@@ -145,6 +160,8 @@ export default function (pi: ExtensionAPI) {
 	const ledgers = new LedgerCache();
 	/** Bumped on every repaint so the Agent List knows its cached render is stale. */
 	let version = 0;
+	/** The composite view identity last written to this child's ledger. */
+	let publishedViewId: string | undefined;
 	/** Bumped only when the viewed Task's body changes, never by navigation or clocks. */
 	let transcriptRevision = 0;
 	let spin = 0;
@@ -201,6 +218,7 @@ export default function (pi: ExtensionAPI) {
 			taskId: childTaskId,
 			depth,
 			updatedAt: now,
+			...(compositeTaskId ? { viewing: compositeTaskId } : {}),
 			tasks: (registry?.all() ?? []).map((task) => ({
 				id: task.id,
 				agent: task.agent,
@@ -216,7 +234,19 @@ export default function (pi: ExtensionAPI) {
 
 	const repaint = () => {
 		version++;
-		publishLedger();
+		// A view identity is a state transition, not a timer tick. Write it at
+		// once so the Parent cannot read a ledger that still describes the
+		// previous Task while the child already shows a nested one.
+		if (compositeTaskId !== publishedViewId) {
+			publishedViewId = compositeTaskId;
+			publishLedger(true);
+		} else {
+			publishLedger();
+		}
+		// A child can open or close a nested Task on its own. Follow what its
+		// ledger says it is viewing instead of trusting a Parent-side guess; the
+		// same sync keeps Esc aimed at the screen's Task, not its owner.
+		syncViewedNested();
 		widgetRepaint?.();
 		attachRepaint?.();
 		compositeView?.requestRepaint();
@@ -252,6 +282,21 @@ export default function (pi: ExtensionAPI) {
 	const snippet = (text: string, width: number) => truncateToWidth(text, Math.max(1, width));
 	const dim = (theme: unknown, text: string) => (theme as ThemeLike).fg("dim" as never, text);
 
+	/**
+	 * Pi hands every event its own context object, so comparing a captured
+	 * context by identity stops matching after the first turn. A notice belongs
+	 * to the UI this process currently has; a shut-down session leaves none.
+	 */
+	const notify = (message: string, type: "info" | "warning" | "error" = "info") => {
+		const current = lastContext;
+		if (!current) return;
+		try {
+			current.ui.notify(message, type);
+		} catch {
+			// A closing TUI can tear the UI out from under a notice.
+		}
+	};
+
 	/** Short label for an agent's model: the configured role when there is one. */
 	const modelLabel = (name: string): string | undefined => {
 		const agent = discoverAgents().find((entry) => entry.name.toLowerCase() === name.toLowerCase());
@@ -259,15 +304,37 @@ export default function (pi: ExtensionAPI) {
 		return mapped ?? agent?.model;
 	};
 
-	/** Validate a resolved model against what this Pi can actually run. */
-	const isKnownModel = (ctx: ExtensionContext, id: string): boolean => {
+	/**
+	 * The models this Pi can run. The Parent's current model is included even if
+	 * a stale registry snapshot has not listed it yet, so inheritance remains
+	 * valid; an explicit model still has to be in the catalogue.
+	 */
+	const availableModels = (ctx: ExtensionContext) => {
 		try {
-			const models = ctx.modelRegistry?.getAvailable?.() ?? [];
-			if (models.length === 0) return true;
-			return models.some((model) => `${model.provider}/${model.id}` === id || model.id === id);
+			const models = [...(ctx.modelRegistry?.getAvailable?.() ?? [])];
+			const current = ctx.model;
+			if (current && !models.some((model) => model.provider === current.provider && model.id === current.id)) models.push(current);
+			return models;
 		} catch {
-			return true;
+			return ctx.model ? [ctx.model] : [];
 		}
+	};
+
+	/** Resolve, then validate against this Pi's models and the model's reasoning levels. */
+	const checkModel = (
+		ctx: ExtensionContext,
+		resolution: ReturnType<typeof resolveModel>,
+		reasoning: ThinkingLevel | undefined,
+	) => {
+		const checked = validateModelChoice(resolution, { models: availableModels(ctx), inherited: ctx.model, reasoning });
+		// An inherited model is concrete for this launch when reasoning was
+		// requested: pass it explicitly so the child and the resume use exactly
+		// the model whose levels were validated, not a later Parent model that
+		// Pi would clamp elsewhere.
+		if (!checked.error && !checked.model && reasoning && ctx.model) {
+			return { ...checked, model: `${ctx.model.provider}/${ctx.model.id}` };
+		}
+		return checked;
 	};
 
 	const resolveAgent = (name: string) => {
@@ -317,6 +384,9 @@ export default function (pi: ExtensionAPI) {
 			partial: task.partial,
 			sessionFile: task.sessionFile,
 			usage: task.usage,
+			model: task.model,
+			requestedModel: task.requestedModel,
+			reasoning: task.reasoning,
 		});
 	};
 
@@ -422,7 +492,10 @@ export default function (pi: ExtensionAPI) {
 			concurrency: config.concurrency,
 			messageMode: config.messageMode,
 			maxTokensPerTask: config.maxTokensPerTask,
-			resolveModel: (agent, requested) => resolveModel(agent.name, agent.model, config, requested).model,
+			resolveModel: (agent, requested, reasoning) => {
+				const current = lastContext ?? ctx;
+				return checkModel(current, resolveModel(agent.name, agent.model, config, requested), reasoning);
+			},
 			resolveLimits: (agent) => resolveLimits(agent, config.agentLimits[agent.name] ?? config.agentLimits["*"], ctx.cwd),
 			createEnvironment: (task, agent) => environmentFor(ctx, task, agent),
 			resolveAgent,
@@ -460,7 +533,7 @@ export default function (pi: ExtensionAPI) {
 				if (shouldCloseInlineView(compositeTaskId, changed)) {
 					compositeClose?.("exit");
 				}
-				selection.index(taskIds());
+				selection.index(selectionKeys());
 				refreshSessionGuard();
 				repaint();
 				setAnimation((registry?.active() ?? []).some((task) => task.state === "running"));
@@ -527,17 +600,32 @@ export default function (pi: ExtensionAPI) {
 			? [...rows, { kind: "task" as const, task: viewed }]
 			: rows;
 	};
-	const taskRows = () => visibleRows().filter((row) => row.kind === "task");
-	const taskIds = () => taskRows().map((row) => row.task.id);
 
-	/** A child's live Tasks, read from the ledger it publishes. */
+	/** A child's Tasks, read from the ledger it publishes. */
 	const nestedFor = (task: Task): LedgerTask[] => {
 		if (!sessionDir) return [];
 		const ledger = ledgers.get(ledgerPath(sessionDir, task.id));
-		return (ledger?.tasks ?? []).filter((kid) => kid.state === "running" || kid.state === "queued").slice(0, 4);
+		const kids = ledger?.tasks ?? [];
+		const live = kids.filter((kid) => kid.state === "running" || kid.state === "queued");
+		// A finished nested Task is offered only while its owner is alive: the
+		// owner holds the registry and session file, so it is the only thing that
+		// can resume one. Once it has finished, there is no route to that session.
+		const holderLive = task.state === "running" || task.state === "queued";
+		const finished = holderLive
+			? kids.filter((kid) => kid.state !== "running" && kid.state !== "queued")
+			: [];
+		const shown = [...live, ...finished].slice(0, 4);
+		// A child can open any of its Tasks from its own /agents picker. Keep the
+		// viewed one addressable even when it is not in the first four rows.
+		const viewed = holderLive ? ledgerView(ledger) : { known: true, id: undefined };
+		if (viewed.id && !shown.some((kid) => kid.id === viewed.id)) {
+			const viewedTask = kids.find((kid) => kid.id === viewed.id);
+			if (viewedTask) shown.splice(Math.max(0, shown.length - 1), 1, viewedTask);
+		}
+		return shown;
 	};
 
-	/** Nested rows are informational: their transcript lives in another process. */
+	/** Nested rows are drawn from a child's ledger; their transcript lives in that child. */
 	const nestedRow = (kid: LedgerTask): Task => ({
 		id: kid.id,
 		agent: kid.agent,
@@ -553,17 +641,95 @@ export default function (pi: ExtensionAPI) {
 		transcript: [],
 	});
 
-	const clampSelection = (): number => selection.index(taskIds());
-	const selectViewed = () => selection.view(activeTaskId ?? compositeTaskId, taskIds());
+	/**
+	 * Adopt the nested Task the composed child says it is showing.
+	 *
+	 * The child owns that view: it can open a nested Task from its own /agents
+	 * picker, which never passes through a Parent route. Its ledger is therefore
+	 * the shared truth for both the active row and which Task Esc may stop. A
+	 * missing ledger is not evidence that nothing is open, so the last known id
+	 * is kept until the child publishes one.
+	 */
+	const syncViewedNested = (): { id?: string; task?: LedgerTask } | undefined => {
+		const holderId = compositeTaskId;
+		if (!holderId || !sessionDir) return undefined;
+		const holder = registry?.get(holderId);
+		if (!holder) return undefined;
+		const view = ledgerView(ledgers.get(ledgerPath(sessionDir, holder.id)));
+		if (!view.known) return undefined;
+
+		const live = view.id && isLiveLedgerTask(view.task) ? view : undefined;
+		const previous = compositeNestedId;
+		if (live?.id) {
+			compositeNestedId = live.id;
+			if (navMode && previous && previous !== live.id) {
+				const ids = selectionKeys();
+				if (ids[selection.index(ids) - 1] === nestedTargetKey(holderId, previous)) {
+					selection.view(nestedTargetKey(holderId, live.id), ids);
+				}
+			}
+		} else if (previous) {
+			compositeNestedId = undefined;
+			if (navMode) selection.view(holderId, selectionKeys());
+		}
+		return view.id ? { id: view.id, task: view.task } : undefined;
+	};
+
+	/** One selectable Agent List row, including nested Tasks owned by a child. */
+	interface ListTarget {
+		key: string;
+		task: Task;
+		depth: number;
+		/** The direct Task whose child owns this nested row. */
+		holder?: Task;
+	}
+
+	const listTargets = (): ListTarget[] => {
+		const targets: ListTarget[] = [];
+		for (const row of visibleRows()) {
+			if (row.kind !== "task") continue;
+			targets.push({ key: row.task.id, task: row.task, depth: 0 });
+			for (const kid of nestedFor(row.task)) {
+				targets.push({
+					key: nestedTargetKey(row.task.id, kid.id),
+					task: nestedRow(kid),
+					depth: 1,
+					holder: row.task,
+				});
+			}
+		}
+		return targets;
+	};
+	const selectionKeys = () => listTargets().map((target) => target.key);
+	const activeSelectionKey = (): string | undefined =>
+		compositeNestedId && compositeTaskId
+			? nestedTargetKey(compositeTaskId, compositeNestedId)
+			: activeTaskId ?? compositeTaskId;
+
+	const clampSelection = (): number => selection.index(selectionKeys());
+	const selectViewed = () => selection.view(activeSelectionKey(), selectionKeys());
 	const moveSelection = (direction: number) => {
-		const ids = taskIds();
+		const ids = selectionKeys();
 		selection.select(selection.index(ids) + direction, ids);
 	};
 
-	const selectedTask = (): Task | undefined => {
-		const rows = taskRows();
-		const row = rows[clampSelection() - 1];
-		return row && row.kind === "task" ? row.task : undefined;
+	const selectedTarget = (): ListTarget | undefined => listTargets()[clampSelection() - 1];
+	const selectedTask = (): Task | undefined => selectedTarget()?.task;
+
+	/**
+	 * A selected finished nested row that its owner can still resume.
+	 *
+	 * The owner must be alive: it owns the nested registry and session file, and
+	 * once it has finished there is no route to that session from the root. The
+	 * root never adopts the Task, so a missing owner is a refusal, not a launch.
+	 */
+	const nestedResumeTarget = (target: ListTarget | undefined): { holder: Task; task: Task } | undefined => {
+		const holder = target?.holder;
+		const task = target?.task;
+		if (!holder || !task) return undefined;
+		if (task.state === "running" || task.state === "queued") return undefined;
+		if (holder.state !== "running" && holder.state !== "queued") return undefined;
+		return { holder, task };
 	};
 
 	// ------------------------------------------------------------------ view
@@ -669,6 +835,12 @@ export default function (pi: ExtensionAPI) {
 								});
 								screenSwap = createScreenSwap(tui, selector, transcript);
 							}
+							if (embeddedListHidden) {
+								cachedWidth = -1;
+								cachedLines = [];
+								hitMap = [];
+								return cachedLines;
+							}
 							const focused = navMode;
 							const current = clampSelection();
 							if (
@@ -687,23 +859,26 @@ export default function (pi: ExtensionAPI) {
 							cachedHover = hoverRow;
 
 							const rows: AgentRow[] = [];
-							visibleRows().forEach((row, index) => {
-								if (row.kind === "main") {
-									rows.push({ kind: "main", selected: focused && current === 0, active: !activeTaskId && !compositeTaskId, hovered: hoverRow === "main" });
-									return;
-								}
-								const kids = nestedFor(row.task);
+							const mainRow = visibleRows().find((row) => row.kind === "main");
+							if (mainRow && mainRow.kind === "main") {
+								rows.push({ kind: "main", selected: focused && current === 0, active: !activeTaskId && !compositeTaskId, hovered: hoverRow === "main" });
+							}
+							listTargets().forEach((target, index) => {
+								const selected = focused && current === index + 1;
+								const nested = target.depth > 0;
+								const active = nested
+									? compositeTaskId === target.holder?.id && compositeNestedId === target.task.id
+									: (activeTaskId === target.task.id || compositeTaskId === target.task.id) && !compositeNestedId;
 								rows.push({
 									kind: "task",
-									task: row.task,
-									selected: focused && current === index,
-									active: activeTaskId === row.task.id || compositeTaskId === row.task.id,
-									hovered: hoverRow === row.task.id,
-									descendants: kids.length,
+									task: target.task,
+									selected,
+									active,
+									hovered: hoverRow === target.key,
+									hitId: target.key,
+									depth: target.depth,
+									descendants: nested ? undefined : nestedFor(target.task).length,
 								});
-								for (const kid of kids) {
-									rows.push({ kind: "task", task: nestedRow(kid), selected: false, depth: 1 });
-								}
 							});
 							const layout = agentListLayout(rows, {
 								width,
@@ -726,6 +901,7 @@ export default function (pi: ExtensionAPI) {
 									childOpen,
 									childFocused: childOpen && !focused,
 									liveSelection: focusedTask?.state === "running" || focusedTask?.state === "queued",
+									resumeSelection: focused && nestedResumeTarget(selectedTarget()) !== undefined,
 									activeCount: active,
 								});
 								if (hint) {
@@ -755,8 +931,12 @@ export default function (pi: ExtensionAPI) {
 								if (!ctx) return { handled: true };
 								if (rowId === "main") returnToMain(ctx);
 								else if (rowId) {
-									const task = registry?.get(rowId);
-									if (task) void attach(ctx, task);
+									const target = listTargets().find((entry) => entry.key === rowId);
+									if (target) {
+										navMode = true;
+										selection.view(target.key, selectionKeys());
+										openSelected(ctx, target);
+									}
 								}
 								return { handled: true };
 							}
@@ -784,6 +964,9 @@ export default function (pi: ExtensionAPI) {
 
 	const focusList = (ctx: ExtensionContext) => {
 		lastContext = ctx;
+		// A composed child's list is hidden below its Parent's list. Focusing it
+		// would let an invisible widget consume keys meant for the child's view.
+		if (embeddedListHidden) return;
 		if (!registry || (registry.active().length === 0 && !activeTaskId && !compositeTaskId)) {
 			ctx.ui.notify("No subagents running. Use /agents to open a finished one.", "info");
 			return;
@@ -816,6 +999,183 @@ export default function (pi: ExtensionAPI) {
 		return [ctx.ui.theme.fg("dim", `${label} · ${suffix}`)];
 	};
 
+	/** Ask a composed child to hide or draw its own Agent List. */
+	const setChildAgentListVisible = async (holderId: string, visible: boolean): Promise<void> => {
+		if (!ptyRuntime) return;
+		try {
+			await ptyRuntime.control(holderId, { type: "embedded_list", visible });
+		} catch {
+			// The child may have settled while the Parent was leaving its view.
+		}
+	};
+
+	/** Run nested view changes in order for one owner. */
+	const queueNestedControl = <T>(holderId: string, operation: () => Promise<T>): Promise<T> => {
+		const previous = nestedControlQueues.get(holderId) ?? Promise.resolve();
+		const next = previous.catch(() => undefined).then(operation);
+		const tracked = next.finally(() => {
+			if (nestedControlQueues.get(holderId) === tracked) nestedControlQueues.delete(holderId);
+		});
+		nestedControlQueues.set(holderId, tracked);
+		return next;
+	};
+
+	/**
+	 * Route the Parent's selection into the child that owns a nested Task.
+	 *
+	 * The Parent never owns that grandchild PTY. It asks the child's own
+	 * pi-attach UI to open the nested Task; the child's screen is already being
+	 * mirrored here, so the grandchild then appears in this same composite.
+	 */
+	const routeToNestedNow = async (ctx: ExtensionContext, holderId: string, nestedId: string): Promise<void> => {
+		if (!ptyRuntime) return;
+		try {
+			await setChildAgentListVisible(holderId, false);
+			if (compositeTaskId !== holderId) return;
+			await ptyRuntime.control(holderId, { type: "nested_attach", taskId: nestedId });
+			if (compositeTaskId !== holderId) {
+				await ptyRuntime.control(holderId, { type: "nested_detach" }).catch(() => undefined);
+				return;
+			}
+			compositeNestedId = nestedId;
+			pendingNestedRoute = undefined;
+			selection.view(nestedTargetKey(holderId, nestedId), selectionKeys());
+			navMode = true;
+			repaint();
+		} catch (error) {
+			compositeNestedId = undefined;
+			notify(`Could not open the nested Subagent: ${error instanceof Error ? error.message : String(error)}`, "error");
+			repaint();
+		}
+	};
+
+	const routeToNested = (ctx: ExtensionContext, holderId: string, nestedId: string): Promise<void> =>
+		queueNestedControl(holderId, () => routeToNestedNow(ctx, holderId, nestedId));
+
+	/** Close the nested view a composed child opened, leaving that Task running. */
+	const detachNested = async (holderId: string): Promise<void> => {
+		if (!ptyRuntime) return;
+		await queueNestedControl(holderId, async () => {
+			try {
+				await ptyRuntime!.control(holderId, { type: "nested_detach" });
+			} catch {
+				// The nested view may already have closed because the Task settled.
+			}
+			if (compositeTaskId === holderId) {
+				compositeNestedId = undefined;
+				selection.view(holderId, selectionKeys());
+				repaint();
+			}
+		});
+	};
+
+	/** Stop the nested Task through its owner; never stop the owner by mistake. */
+	const stopNested = async (ctx: ExtensionContext, holderId: string, nestedId: string): Promise<void> => {
+		if (!ptyRuntime) {
+			notify("Nested Tasks can be stopped only when the PTY transport is in use.", "warning");
+			return;
+		}
+		await queueNestedControl(holderId, async () => {
+			try {
+				await ptyRuntime!.control(holderId, { type: "nested_stop", taskId: nestedId });
+			} catch (error) {
+				notify(`Could not stop the nested Subagent: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+			repaint();
+		});
+	};
+
+	/**
+	 * Resume a finished nested Task from the root.
+	 *
+	 * The root never launches it. The child that spawned it holds the nested
+	 * registry, session file, model and worktree, so the fresh instruction is
+	 * routed there over the control socket and the Task continues in the exact
+	 * session it recorded, at its own depth. The dialog names the destination, so
+	 * an instruction meant for the nested Task is not mistaken for a message to
+	 * the child that owns it.
+	 */
+	const resumeNested = async (ctx: ExtensionContext, target: ListTarget): Promise<void> => {
+		const holder = target.holder;
+		if (!holder) return;
+		const nestedLabel = `${agentLabel(target.task.agent)} · ${target.task.name || target.task.title}`;
+		const ownerLabel = `${agentLabel(holder.agent)} · ${holder.name || holder.title}`;
+		if (!ptyRuntime) {
+			notify("Resuming a nested Subagent needs the PTY transport.", "warning");
+			return;
+		}
+		if (nestedResumeTarget(target) === undefined) {
+			// The row changed between the key press and here: a resumed Task is live
+			// again, or its owner has settled. Either way there is no target left.
+			notify(`${nestedLabel} is no longer waiting to be resumed.`, "warning");
+			return;
+		}
+		const message = await (lastContext ?? ctx).ui.input(
+			`Resume ${nestedLabel} in its own session, through ${ownerLabel}`,
+			"Fresh instruction for the nested Subagent. It keeps its model, depth and working directory.",
+		);
+		if (message === undefined) return;
+		if (!message.trim()) {
+			notify(`The instruction was empty; ${nestedLabel} was not resumed.`, "warning");
+			return;
+		}
+		await queueNestedControl(holder.id, async () => {
+			// The dialog is modal, so the owner can settle while it is open. Once it
+			// has, the nested Task is unreachable and must not be adopted here.
+			const owner = registry?.get(holder.id);
+			if (!owner || (owner.state !== "running" && owner.state !== "queued")) {
+				notify(`${ownerLabel} has finished, so ${nestedLabel} cannot be resumed from here.`, "warning");
+				repaint();
+				return;
+			}
+			try {
+				await ptyRuntime!.control(holder.id, { type: "nested_resume", taskId: target.task.id, message });
+				notify(`Resumed ${nestedLabel} through ${ownerLabel}; its answer arrives in that Subagent's session.`);
+			} catch (error) {
+				notify(`Could not resume ${nestedLabel}: ${error instanceof Error ? error.message : String(error)}`, "error");
+			}
+			repaint();
+		});
+	};
+
+	const endNestedCompositeNow = async (holderId: string): Promise<void> => {
+		if (!ptyRuntime) return;
+		try {
+			await ptyRuntime.control(holderId, { type: "nested_detach" });
+		} catch {
+			// A settled child has already closed its nested view.
+		}
+		await setChildAgentListVisible(holderId, true);
+	};
+
+	/** Restore the child's own Agent List when the Parent stops composing it. */
+	const endNestedComposite = (holderId: string): Promise<void> =>
+		queueNestedControl(holderId, () => endNestedCompositeNow(holderId));
+
+	const beginNestedCompositeNow = async (ctx: ExtensionContext, holderId: string): Promise<void> => {
+		if (!ptyRuntime) return;
+		const requested = pendingNestedRoute?.holderId === holderId ? pendingNestedRoute.taskId : undefined;
+		pendingNestedRoute = undefined;
+		await setChildAgentListVisible(holderId, false);
+		if (compositeTaskId !== holderId) return;
+		if (requested) {
+			await routeToNestedNow(ctx, holderId, requested);
+			return;
+		}
+		// Attaching the owner directly must not inherit a nested view left from
+		// an earlier visit.
+		try {
+			await ptyRuntime.control(holderId, { type: "nested_detach" });
+		} catch {
+			// No nested view was open.
+		}
+		compositeNestedId = undefined;
+		repaint();
+	};
+
+	const beginNestedComposite = (ctx: ExtensionContext, holderId: string): Promise<void> =>
+		queueNestedControl(holderId, () => beginNestedCompositeNow(ctx, holderId));
+
 	/**
 	 * Present one PTY session inside the Parent TUI.
 	 *
@@ -830,13 +1190,16 @@ export default function (pi: ExtensionAPI) {
 		ctx: ExtensionContext,
 		session: PtySessionLike,
 		task: Task,
+		options: { live?: boolean } = {},
 	): Promise<{ reason: string; failure?: string }> => {
 		let failure: string | undefined;
 		let reason = "error";
 		let swapped = false;
+		let compositeOpened = false;
 		const generation = attachGeneration;
 		compositeTaskId = task.id;
-		selection.view(task.id, taskIds());
+		compositeNestedId = undefined;
+		selection.view(task.id, selectionKeys());
 		repaint();
 		try {
 			reason = await ctx.ui.custom<string>((tui, _theme, _keybindings, done) => {
@@ -880,6 +1243,7 @@ export default function (pi: ExtensionAPI) {
 						});
 						compositeView = view;
 						compositeClose = (exit = "key") => finish(exit);
+						compositeOpened = true;
 						if (pendingInlineClose === generation) {
 							compositeClose("switch");
 						} else {
@@ -888,6 +1252,7 @@ export default function (pi: ExtensionAPI) {
 							// child focused, is the destructive stop.
 							navMode = true;
 							repaint();
+							if (options.live) void beginNestedComposite(ctx, task.id);
 						}
 						return view;
 					} catch (error) {
@@ -932,7 +1297,10 @@ export default function (pi: ExtensionAPI) {
 			if (swapped) screenSwap?.restore();
 			handoffView?.dispose();
 			handoffView = undefined;
+			if (compositeOpened && options.live) void endNestedComposite(task.id);
+			if (pendingNestedRoute?.holderId === task.id) pendingNestedRoute = undefined;
 			compositeTaskId = undefined;
+			compositeNestedId = undefined;
 			navMode = false;
 			repaint();
 		}
@@ -958,7 +1326,7 @@ export default function (pi: ExtensionAPI) {
 
 		let outcome: { reason: string; failure?: string } = { reason: "error" };
 		try {
-			outcome = await showChildSession(ctx, session, task);
+			outcome = await showChildSession(ctx, session, task, { live: true });
 		} finally {
 			// Releases the hold, and the mirror too if the Task finished (or its
 			// child exited) while the view owned the screen.
@@ -1068,6 +1436,7 @@ export default function (pi: ExtensionAPI) {
 			if (activeTaskId) childDrafts.set(activeTaskId, ctx.ui.getEditorText());
 			else parentDraft = ctx.ui.getEditorText();
 			activeTaskId = task.id;
+			selection.view(task.id, selectionKeys());
 			transcriptRevision++;
 			ctx.ui.setEditorText(childDrafts.get(task.id) ?? "");
 			// The reconstructed view has no child input, so the Agent List owns
@@ -1081,8 +1450,58 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	const attach = (ctx: ExtensionContext, task: Task): Promise<void> =>
-		attachSwitch.request(task.id, () => attachOne(ctx, task));
+	const attach = (ctx: ExtensionContext, task: Task, options: { nestedId?: string } = {}): Promise<void> => {
+		pendingNestedRoute = options.nestedId ? { holderId: task.id, taskId: options.nestedId } : undefined;
+		return attachSwitch.request(task.id, () => attachOne(ctx, task));
+	};
+
+	/**
+	 * Attach a nested Task through the child that owns it. When that child is not
+	 * already on screen, open it first and let `beginNestedComposite` route the
+	 * nested row as the view settles.
+	 */
+	const attachNested = (ctx: ExtensionContext, target: ListTarget): void => {
+		const holder = target.holder;
+		if (!holder) {
+			void attach(ctx, target.task);
+			return;
+		}
+		if (!ptyRuntime) {
+			ctx.ui.notify("Nested Tasks can be opened only when the PTY transport is in use.", "warning");
+			return;
+		}
+		navMode = true;
+		selection.view(target.key, selectionKeys());
+		repaint();
+		if (compositeTaskId === holder.id) {
+			if (compositeView) void routeToNested(ctx, holder.id, target.task.id);
+			else pendingNestedRoute = { holderId: holder.id, taskId: target.task.id };
+			return;
+		}
+		void attach(ctx, holder, { nestedId: target.task.id });
+	};
+
+	/**
+	 * Enter on a selected row. A nested row routes into its owner; selecting the
+	 * owner again while a nested view is open returns to the owner instead of
+	 * closing and reopening the same composite.
+	 */
+	const openSelected = (ctx: ExtensionContext, target: ListTarget | undefined): void => {
+		if (!target) return;
+		if (target.holder) {
+			// A live nested row opens through the child that owns it. A finished one
+			// can only be resumed by that child; the root never launches it itself.
+			if (target.task.state === "running" || target.task.state === "queued") attachNested(ctx, target);
+			else void resumeNested(ctx, target);
+			return;
+		}
+		if (compositeTaskId === target.task.id && compositeNestedId) {
+			navMode = true;
+			void detachNested(target.task.id);
+			return;
+		}
+		void attach(ctx, target.task);
+	};
 
 	const returnToMain = (ctx: ExtensionContext) => {
 		// The Agent List's main row stays visible beside an inline child; clicking
@@ -1099,6 +1518,92 @@ export default function (pi: ExtensionAPI) {
 		restoreEditor?.();
 		navMode = false;
 		repaint();
+	};
+
+	/** Wait for an asynchronous UI transition without blocking the event loop. */
+	const waitForUi = async (predicate: () => boolean, timeoutMs: number): Promise<boolean> => {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			if (predicate()) return true;
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		return predicate();
+	};
+
+	/**
+	 * Child side: answer nested requests from the Parent that is composing this
+	 * child. The Parent owns the outer screen; this child owns the nested PTY,
+	 * so the request lands here and opens the same composite view it would open
+	 * when used directly.
+	 */
+	const installNestedControl = () => {
+		unsubscribeNestedControl?.();
+		unsubscribeNestedControl = undefined;
+		if (!childTaskId) return;
+		const host: NestedControlHost = {
+			async attach(taskId) {
+				const ctx = lastContext;
+				const task = registry?.get(taskId);
+				if (!ctx) return { ok: false, error: "This Subagent is not ready to show a nested Task." };
+				if (!task) return { ok: false, error: "That nested Task is no longer available." };
+				if (task.state !== "running" && task.state !== "queued") return { ok: false, error: "That nested Task has finished." };
+				if (compositeTaskId === taskId) {
+					navMode = false;
+					repaint();
+					return { ok: true };
+				}
+				if (activeTaskId) returnToMain(ctx);
+				void attach(ctx, task);
+				if (!(await waitForUi(() => compositeTaskId === taskId || activeTaskId === taskId, 8000))) {
+					return { ok: false, error: "The nested Task did not open in this Subagent." };
+				}
+				// The Parent's Agent List owns Up/Down; this child's hidden list must
+				// not consume them once the view is open.
+				navMode = false;
+				repaint();
+				return { ok: true };
+			},
+			async detach() {
+				if (compositeTaskId) {
+					if (compositeClose) compositeClose("switch");
+					await waitForUi(() => compositeTaskId === undefined, 5000);
+				} else if (activeTaskId && lastContext) {
+					returnToMain(lastContext);
+				}
+				navMode = false;
+				repaint();
+				return { ok: true };
+			},
+			async stop(taskId) {
+				const stopped = registry?.stop(taskId) ?? false;
+				return stopped ? { ok: true } : { ok: false, error: "That nested Task is not running." };
+			},
+			async resume(taskId, message) {
+				// This child is the only authority for its own nested Task: the session
+				// file, registry, model and worktree all live here, so the root hands the
+				// instruction over instead of launching a second writer itself.
+				const outcome = await resumeFinishedNestedTask(
+					{
+						task: (id) => registry?.get(id),
+						processAlive: (id) => ptyRuntime?.childAlive(id) === true,
+						viewerAlive: (id) => ptyRuntime?.reopenedFor(id)?.alive === true,
+						resume: (id, text) => registry?.resume(id, text) ?? { ok: false, error: "The nested Task list is not ready yet." },
+					},
+					taskId,
+					message,
+				);
+				return outcome.ok
+					? { ok: true, ...(outcome.data ? { data: { ...outcome.data } } : {}) }
+					: { ok: false, error: outcome.error ?? "Could not resume that nested Task." };
+			},
+			setEmbeddedListVisible(visible) {
+				embeddedListHidden = !visible;
+				// The Parent's list owns navigation whenever this one is hidden.
+				if (embeddedListHidden) navMode = false;
+				repaint();
+			},
+		};
+		unsubscribeNestedControl = serveNestedControl(pi, host);
 	};
 	// ------------------------------------------------------------------ /agents
 
@@ -1162,7 +1667,19 @@ export default function (pi: ExtensionAPI) {
 			agent: Type.String({ description: "Name of the agent definition to run" }),
 			name: Type.Optional(Type.String({ description: "Short Title Case name for this Task, e.g. \"Inspect ADR files\"" })),
 			model: Type.Optional(
-				Type.String({ description: "Declared model role to run this Task on, e.g. \"fast\". Omit to use the agent's configured model." }),
+				Type.String({
+					description:
+						'Declared model role (e.g. "fast") or exact provider/model-id (e.g. "provider/model") for this Task. There is no fallback: an unknown or unavailable model fails the Task. Omit to use the agent\'s configured model.',
+				}),
+			),
+			reasoning: Type.Optional(
+				Type.Union(
+					THINKING_LEVELS.map((level) => Type.Literal(level)),
+					{
+						description:
+							"Reasoning effort for this Task. Overrides the agent's effort and is validated against the model; an unsupported level fails the Task. Omit to use the agent's configured effort.",
+					},
+				),
 			),
 			isolate: Type.Optional(
 				Type.Boolean({ description: "Run in its own git worktree, so this Task cannot touch the Parent's files. Off unless the agent asks for it." }),
@@ -1172,28 +1689,26 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const current = ensureRegistry(ctx);
-			const agent = resolveAgent(params.agent);
-			const resolution = agent ? resolveModel(agent.name, agent.model, config, params.model) : { source: "inherit" as const };
-			if (resolution.warning) ctx.ui.notify(resolution.warning, "warning");
-			if (resolution.model && !isKnownModel(ctx, resolution.model)) {
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: `Unknown model "${resolution.model}" from the ${resolution.source} layer. Fix config.json or the agent file, or omit the model.`,
-						},
-					],
-					details: { handle: "", agent: params.agent, title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
-					isError: true,
-				};
+			const fail = (text: string) => ({
+				content: [{ type: "text" as const, text }],
+				details: { handle: "", agent: params.agent, title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
+				isError: true,
+			});
+
+			const reasoning = params.reasoning;
+			if (reasoning !== undefined && !isThinkingLevel(reasoning)) {
+				return fail(`Unknown reasoning level "${reasoning}". Use one of ${THINKING_LEVELS.join(", ")}.`);
 			}
-			const result = current.start(params.agent, params.prompt, params.name, params.model, params.isolate);
+
+			const agent = resolveAgent(params.agent);
+			const resolution = agent
+				? checkModel(ctx, resolveModel(agent.name, agent.model, config, params.model), reasoning)
+				: checkModel(ctx, { source: "inherit" }, reasoning);
+			if (resolution.error) return fail(resolution.error);
+
+			const result = current.start(params.agent, params.prompt, params.name, params.model, params.isolate, reasoning);
 			if (!result.ok || !result.task) {
-				return {
-					content: [{ type: "text" as const, text: result.error ?? "Could not start the task." }],
-					details: { handle: "", agent: params.agent, title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
-					isError: true,
-				};
+				return fail(result.error ?? "Could not start the task.");
 			}
 
 			const task = result.task;
@@ -1214,6 +1729,8 @@ export default function (pi: ExtensionAPI) {
 					prompt: task.prompt,
 					state: task.state,
 					sessionFile: task.sessionFile,
+					model: task.model,
+					reasoning: task.reasoning,
 				} satisfies TaskDetails,
 			};
 		},
@@ -1318,6 +1835,11 @@ export default function (pi: ExtensionAPI) {
 		compositeView?.dispose();
 		compositeView = undefined;
 		compositeTaskId = undefined;
+		compositeNestedId = undefined;
+		pendingNestedRoute = undefined;
+		publishedViewId = undefined;
+		embeddedListHidden = false;
+		nestedControlQueues.clear();
 		handoffView?.dispose();
 		handoffView = undefined;
 		terminalHandoff.clear();
@@ -1339,6 +1861,8 @@ export default function (pi: ExtensionAPI) {
 		childDrafts.clear();
 		unsubscribeInput?.();
 		unsubscribeInput = undefined;
+		unsubscribeNestedControl?.();
+		unsubscribeNestedControl = undefined;
 		registry?.shutdown();
 		registry = undefined;
 		removeSessionGuardManifest(sessionGuardFile);
@@ -1357,6 +1881,7 @@ export default function (pi: ExtensionAPI) {
 		dispose();
 		ensureRegistry(ctx);
 		restore(ctx);
+		installNestedControl();
 
 		// Stacked on Pi's own @ provider, so @ still attaches files; an agent row
 		// is offered only when the token matches a declared agent.
@@ -1377,25 +1902,38 @@ export default function (pi: ExtensionAPI) {
 			// Without this, /resume's arrows moved the list and Esc stopped the child
 			// behind the picker.
 			if (screenSwap?.foreignFocus(compositeView)) return undefined;
+			// A composed child's own Agent List is not drawn, so it must never keep
+			// focus and swallow keys meant for the view that is drawn.
+			if (embeddedListHidden) navMode = false;
 			// An inline child view normally has focus: every key except Esc and its
 			// own detach key belongs to the child. Esc blurs the Agent List first; a
 			// second Esc stops a live child. Only the detach key's child-side
 			// handling is left in pty-composite.
 			if (compositeView && !navMode) {
-				// Down on the child's empty editor returns to the Parent list, just
-				// as it does from the Parent editor. Pickers and typed input keep it.
-				if (!isKeyRelease(data) && matchesKey(data, Key.down) && compositeView.hasEmptyEditor()) {
+				// Down on a single-line child editor returns to the Parent list and
+				// preserves its draft. Pickers and multiline editors keep the key.
+				if (!isKeyRelease(data) && matchesKey(data, Key.down) && !embeddedListHidden && compositeView.hasNavigableEditor()) {
 					navMode = true;
-					selectViewed();
+					selection.select(0, selectionKeys());
 					repaint();
 					return { consume: true };
 				}
 				if (isCompositeEscape(data, navMode)) {
+					// Resolve the child's current view before the destructive key. A
+					// nested Task the child opened itself must stop, never the owner.
+					const viewed = syncViewedNested();
 					const task = compositeTaskId ? registry?.get(compositeTaskId) : undefined;
 					const action = focusedChildEscapeAction(task?.state, compositeView.hasDismissibleOverlay(), compositeView.hasExplicitDialog());
 					if (action === "forward") return undefined;
 					if (action === "stop" && task) {
-						registry?.stop(task.id);
+						// The screen shows the nested Task, so Esc stops that Task, not
+						// the child that happens to own its PTY. A finished nested view
+						// is closed instead: it has nothing to stop, and the owner is
+						// not what the user is looking at.
+						if (viewed?.id) {
+							if (isLiveLedgerTask(viewed.task)) void stopNested(ctx, task.id, viewed.id);
+							else void detachNested(task.id);
+						} else registry?.stop(task.id);
 						repaint();
 						return { consume: true };
 					}
@@ -1426,10 +1964,13 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (!navMode) {
-				// Down on an empty editor reaches the list, as in Claude Code.
-				if (matchesKey(data, Key.down) && ctx.ui.getEditorText().trim() === "") {
+				// Down on an empty editor reaches the list, as in Claude Code. From a
+				// child editor it selects `main`; from the Parent editor it selects the
+				// Task being viewed.
+				if (matchesKey(data, Key.down) && !embeddedListHidden && ctx.ui.getEditorText().trim() === "") {
 					navMode = true;
-					selectViewed();
+					if (activeTaskId) selection.select(0, selectionKeys());
+					else selectViewed();
 					repaint();
 					return { consume: true };
 				}
@@ -1462,6 +2003,13 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (matchesKey(data, Key.up)) {
+				// Up on `main` leaves the list and gives the keyboard back to the
+				// editor. Lower rows move the selection instead.
+				if (listUpAction(selection.index(selectionKeys())) === "blur") {
+					navMode = false;
+					repaint();
+					return { consume: true };
+				}
 				moveSelection(-1);
 				repaint();
 				return { consume: true };
@@ -1477,18 +2025,28 @@ export default function (pi: ExtensionAPI) {
 				return { consume: true };
 			}
 			if (matchesKey(data, Key.enter)) {
-				const task = selectedTask();
-				if (task) {
-					void attach(ctx, task);
+				const target = selectedTarget();
+				if (target) {
+					openSelected(ctx, target);
 					return { consume: true };
 				}
 				returnToMain(ctx);
 				return { consume: true };
 			}
 			if (data === "x") {
-				const task = selectedTask();
-				if (task && (task.state === "running" || task.state === "queued")) {
-					registry.stop(task.id);
+				const target = selectedTarget();
+				const live = target?.task.state === "running" || target?.task.state === "queued";
+				const action = listStopAction(target?.key, activeSelectionKey(), live);
+				// The selected row is the child on screen: this key belongs to its
+				// editor, so blur the list and let the child receive the typing.
+				if (action === "forward") {
+					navMode = false;
+					repaint();
+					return undefined;
+				}
+				if (action === "stop" && target) {
+					if (target.holder) void stopNested(ctx, target.holder.id, target.task.id);
+					else registry.stop(target.task.id);
 					repaint();
 					return { consume: true };
 				}

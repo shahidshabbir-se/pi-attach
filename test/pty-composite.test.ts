@@ -13,18 +13,21 @@ import {
 	isAnswerableTerminalQuery,
 	PtyCompositeView,
 	screenHasDismissPrompt,
-	screenHasEmptyEditor,
+	screenHasNavigableEditor,
 	screenHasExplicitDialog,
 } from "../src/pty-composite.ts";
 import { createXtermScreen, type PtyMirrorState, type ScreenFrame, type TerminalSize } from "../src/pty-mirror.ts";
 import { createScreenSwap } from "../src/screen-swap.ts";
 
-test("empty child editor permits returning to the parent list without stealing picker or typed input", () => {
+test("single-line child draft can return to the parent list without stealing pickers or multiline input", () => {
 	const rule = "────────────────────────────";
-	assert.equal(screenHasEmptyEditor([rule, "", rule, "footer"]), true);
-	assert.equal(screenHasEmptyEditor([rule, "typed text", rule, "footer"]), false);
-	assert.equal(screenHasEmptyEditor([rule, "Subagents", "↑↓ navigate  enter select  escape/ctrl+c cancel", rule]), false);
-	assert.equal(screenHasEmptyEditor(["unknown layout"]), false);
+	assert.equal(screenHasNavigableEditor([rule, "", rule, "footer"]), true);
+	assert.equal(screenHasNavigableEditor([rule, "typed text", rule, "footer"]), true);
+	assert.equal(screenHasNavigableEditor([rule, "line one", "line two", rule, "footer"]), false);
+	assert.equal(screenHasNavigableEditor([rule, "/", rule, "→ settings", "  model"]), false);
+	assert.equal(screenHasExplicitDialog([rule, "/", rule, "→ settings", "  model"]), true);
+	assert.equal(screenHasNavigableEditor([rule, "Subagents", "↑↓ navigate  enter select  escape/ctrl+c cancel", rule]), false);
+	assert.equal(screenHasNavigableEditor(["unknown layout"]), false);
 });
 
 test("the child is one contiguous viewport, including a blank first row", () => {

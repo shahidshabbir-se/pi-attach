@@ -16,6 +16,7 @@ test("RPC subprocess streams activity, settles and exits", { timeout: 5000 }, as
     readline.createInterface({input:process.stdin}).on('line', line => {
       const x = JSON.parse(line);
       if(x.type === 'get_session_stats') send({type:'response',id:x.id,success:true,data:{sessionFile:'/tmp/child.jsonl',tokens:{input:5}}});
+      if(x.type === 'get_state') send({type:'response',id:x.id,success:true,data:{isStreaming:false,pendingMessageCount:0}});
       if(x.type === 'prompt') {
         send({type:'response',id:x.id,success:true,data:{disposition:'started'}});
         send({type:'message_start',message:{role:'assistant'}});
@@ -63,6 +64,7 @@ async function runDialogChild(answer: string, onDialog: (request: any, agent: st
     readline.createInterface({input:process.stdin}).on('line', line => {
       const x = JSON.parse(line);
       if(x.type === 'get_session_stats') send({type:'response',id:x.id,success:true,data:{}});
+      if(x.type === 'get_state') send({type:'response',id:x.id,success:true,data:{isStreaming:false,pendingMessageCount:0}});
       if(x.type === 'prompt') {
         send({type:'response',id:x.id,success:true,data:{disposition:'started'}});
         send({type:'extension_ui_request',id:'dialog-1',method:'confirm',title:'Allow this command?',message:'rm -rf build'});

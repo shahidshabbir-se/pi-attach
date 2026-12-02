@@ -135,12 +135,20 @@ def exercise(mode):
             assert "❯" in screen, f"{mode}: selection marker missing"
 
             # Pi's ctrl+o belongs to the child and blurred the list; Down on an
-            # empty editor focuses it again, as it does from main.
+            # empty editor focuses it again, selecting `main` as Claude's list does.
             before_focus = len(output)
-            for _ in range(2):
-                os.write(master, b"\x1b[B")
-                collect(0.3)
-            assert "esc focus child" in visible(output[before_focus:]), f"{mode}: Down did not refocus the list"
+            os.write(master, b"\x1b[B")
+            collect(0.4)
+            focused = visible(output[before_focus:])
+            assert "esc focus child" in focused, f"{mode}: Down did not refocus the list"
+            assert "❯ ◯ main" in focused, f"{mode}: Down on the child editor did not select main"
+
+            # A second Down moves the selection to the child.
+            before_child = len(output)
+            os.write(master, b"\x1b[B")
+            collect(0.3)
+            selected = visible(output[before_child:])
+            assert "❯ ✓ explore" in selected, f"{mode}: Down did not select the child"
 
             # Esc with the list focused blurs only: the child stays on screen.
             before_blur = len(output)

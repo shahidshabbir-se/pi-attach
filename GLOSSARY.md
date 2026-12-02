@@ -41,8 +41,12 @@ The finished **Task**'s final answer arriving in the **Parent** as a queued foll
 _Avoid_: result callback, callback, notification
 
 **Agent List**:
-The region listing the **Parent** and every **live** Task, with selection, status and elapsed time. It sits below the editor and is absent while nothing is running — a finished Task keeps its row only while it is being viewed.
+The region listing the **Parent** and every **live** Task, with selection, status and elapsed time. It sits below the editor and is absent while nothing is running — a finished Task keeps its row only while it is being viewed. When a child is composed inline, its own list is hidden and its live Tasks appear as **Nested rows** in this one.
 _Avoid_: agent bar, fleet view, switcher, panel, task list
+
+**Nested row**:
+A Task of a child, indented under that child in the Parent's **Agent List**: live ones always, finished ones while the child is still running. The Parent does not own the nested PTY: under the PTY transport, selecting a live row asks the child that does to open it, stopping it is routed through that child, and selecting a finished row asks that child to resume it in its own session. The tree is drawn once because the composed child's own list is hidden. RPC nested rows remain informative.
+_Avoid_: grandchild, sub-subagent
 
 **Name**:
 The short Title Case phrase that labels a **Task** in the **Agent List**, the launch card and its **Delivery**, such as "List ADR files in docs". The **Parent** supplies it when it delegates; without one it falls back to the delegated prompt.
@@ -61,7 +65,7 @@ The inline **Attach** presentation: the child's mirrored PTY screen fills the sa
 _Avoid_: handoff, takeover, overlay
 
 **Model role**:
-A name such as `fast` or `deep` that an agent or a **Task** asks for, which `config.json` maps to a provider model id. Keeps machine-specific ids out of agent files.
+A name such as `fast` or `deep` that an agent or a **Task** asks for, which `config.json` maps to a provider model id. Keeps machine-specific ids out of agent files. A **Task** may instead name an exact `provider/model-id`; either form is validated and never falls back.
 _Avoid_: alias, tier, model profile
 
 **Resume**:
@@ -86,8 +90,8 @@ The git checkout a Task runs in when isolation is on: one per Task, under `<git 
 
 ## Limits
 
-The bounds and capabilities an agent file declares for its Subagent — turns, effort, skills, MCP servers, hooks, memory, context files — merged with `agentLimits` from config and validated before launch.
+The bounds and capabilities an agent file declares for its Subagent — turns, effort, skills, MCP servers, hooks, memory, context files — merged with `agentLimits` from config and validated before launch. A **Task** may also set `reasoning`, which overrides `effort` for that Task and is kept on resume.
 
 ## Depth
 
-How many Subagents deep a session is. The Parent is `0`; a Task's Subagent is `1`. `nesting.maxDepth` (default `1`) is the point at which `task` is not registered.
+How many Subagents deep a session is. The Parent is `0`; a Task's Subagent is `1`. `nesting.maxDepth` (default `2`) is the point at which `task` is not registered.

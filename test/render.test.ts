@@ -81,6 +81,12 @@ test("hints sit above the list and describe the current focus", () => {
 	assert.equal(agentListHint({ focused: true, childOpen: true, liveSelection: true }), "↑↓ select · enter switch · x stop · esc focus child");
 	assert.equal(agentListHint({ focused: true, childOpen: true, liveSelection: false }), "↑↓ select · enter switch · esc focus child");
 	assert.equal(agentListHint({ focused: true, liveSelection: false }), "↑↓ select · enter view · esc close list");
+	assert.equal(agentListHint({ focused: true, resumeSelection: true }), "↑↓ select · enter resume · esc close list");
+	assert.equal(
+		agentListHint({ focused: true, childOpen: true, resumeSelection: true }),
+		"↑↓ select · enter resume · esc focus child",
+		"a finished nested row says what Enter does, even beside a composed child",
+	);
 	assert.equal(agentListHint({ focused: false, childOpen: true, childFocused: true, liveSelection: true }), "esc stop agent · ↓ list");
 	assert.equal(agentListHint({ focused: false, childOpen: true, childFocused: true, liveSelection: false }), "↓ list");
 	assert.equal(agentListHint({ focused: false, activeCount: 2 }), "2 running · ↓ to manage");
@@ -365,17 +371,31 @@ test("the layout maps every line to the row the mouse would hit", () => {
 	assert.deepEqual(overflow.hit.slice(0, 3), ["main", "sa-0", "sa-1"]);
 });
 
-test("nested rows indent, mark their Parent with a count, and are not clickable", () => {
+test("nested rows use the same mouse hover background as direct rows", () => {
+	const themed: RenderEnv = { ...env, style: { ...env.style, bg: (token, text) => `[${token}]${text}` } };
+	const parent = task({ id: "sa-parent", name: "Write the docs" });
+	const rows: AgentRow[] = [
+		{ kind: "main", selected: false },
+		{ kind: "task", task: parent, selected: false },
+		{ kind: "task", task: task({ id: "sa-kid", name: "Find the ADRs" }), selected: false, depth: 1, hovered: true },
+	];
+	const layout = agentListLayout(rows, { width: 120, now: 2_000, maxRows: 8, env: themed });
+	assert.match(layout.lines[2] ?? "", /^\[selectedBg\]/, "a hovered nested row is highlighted");
+});
+
+test("nested rows indent, mark their Parent with a count, and carry a routed hit target", () => {
 	const parent = task({ id: "sa-parent", name: "Write the docs", descendants: 0 } as Partial<Task>);
+	const key = "nested:sa-parent:sa-kid";
 	const rows: AgentRow[] = [
 		{ kind: "main", selected: false, active: true },
 		{ kind: "task", task: parent, selected: false, active: false, descendants: 1 },
-		{ kind: "task", task: task({ id: "sa-kid", agent: "Explore", name: "Find the ADRs" }), selected: false, depth: 1 },
+		{ kind: "task", task: task({ id: "sa-kid", agent: "Explore", name: "Find the ADRs" }), selected: true, depth: 1, hitId: key },
 	];
 	const layout = agentListLayout(rows, { width: 200, now: 2_000, maxRows: 8, env });
 	const text = layout.lines.join("\n");
 	assert.match(text, /\(\+1\)/, "the Parent row counts its descendants");
 	assert.match(text, /└/, "the nested Task is drawn under its Parent");
+	assert.match(layout.lines[2] ?? "", /\{accent:❯ \}/, "a nested row can be selected");
 	assert.equal(layout.hit[1], "sa-parent");
-	assert.equal(layout.hit[2], null, "a nested row has no click target: its transcript is in another process");
+	assert.equal(layout.hit[2], key, "a nested row routes through the child that owns it");
 });

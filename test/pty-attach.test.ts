@@ -506,7 +506,7 @@ test("PtySession can adopt a PTY launched elsewhere", () => {
 	assert.deepEqual(child.kills, ["SIGHUP"]);
 });
 
-test("childEnvironment strips parent session metadata only", () => {
+test("childEnvironment strips parent session and Herdr pane ownership but preserves other environment", () => {
 	const env = childEnvironment({
 		PI_SESSION_ID: "a",
 		PI_SESSION_FILE: "b",
@@ -514,10 +514,15 @@ test("childEnvironment strips parent session metadata only", () => {
 		PI_MODEL: "d",
 		PI_REASONING_LEVEL: "high",
 		OSC7577_TOKEN: "e",
+		HERDR_ENV: "1",
+		HERDR_PANE_ID: "parent-pane",
+		HERDR_WORKSPACE_ID: "parent-workspace",
+		HERDR_TAB_ID: "parent-tab",
+		HERDR_SOCKET_PATH: "/tmp/herdr.sock",
 		PI_CODING_AGENT: "true",
 		PATH: "/bin",
 	});
-	assert.deepEqual(env, { PI_CODING_AGENT: "true", PATH: "/bin" });
+	assert.deepEqual(env, { HERDR_SOCKET_PATH: "/tmp/herdr.sock", PI_CODING_AGENT: "true", PATH: "/bin" });
 });
 
 test("piPtyArgs pins fullscreen and adds a session without duplicating flags", () => {

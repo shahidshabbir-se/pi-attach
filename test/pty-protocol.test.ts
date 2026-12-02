@@ -124,6 +124,11 @@ test("commands require an id; child records are recognised separately", () => {
 	assert.equal(isPtyCommand({ type: "abort", id: "a" }), true);
 	assert.equal(isPtyCommand({ type: "abort" }), false);
 	assert.equal(isPtyCommand({ type: "hello", id: "a" }), false);
+	assert.equal(isPtyCommand({ type: "nested_attach", id: "a", taskId: "sa-kid" }), true);
+	assert.equal(isPtyCommand({ type: "nested_stop", id: "a", taskId: "sa-kid" }), true);
+	assert.equal(isPtyCommand({ type: "nested_resume", id: "a", taskId: "sa-kid", message: "again" }), true);
+	assert.equal(isPtyCommand({ type: "embedded_list", id: "a", visible: false }), true);
+	assert.equal(isPtyCommand({ type: "get_state", id: "a" }), true, "the settle gate can ask the child for live run status");
 	assert.equal(isChildToParentMessage({ type: "hello", version: PTY_PROTOCOL_VERSION, token: "t", pid: 1 }), true);
 	assert.equal(isChildToParentMessage({ type: "prompt", id: "a", message: "x" }), false);
 });

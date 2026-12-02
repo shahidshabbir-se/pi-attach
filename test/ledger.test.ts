@@ -60,3 +60,22 @@ test("the cache re-reads only when the file changes", () => {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("a ledger says which Task the child shows, and a missing view means its own main", async () => {
+	const { isLiveLedgerTask, ledgerView } = await import("../src/ledger.ts");
+	const base = ledger(2);
+	assert.deepEqual(ledgerView(undefined), { known: false }, "no ledger is not evidence of no view");
+	assert.deepEqual(ledgerView(base), { known: true }, "a ledger without viewing means the child shows itself");
+
+	const viewing = { ...base, viewing: "sa-kid1" };
+	assert.equal(ledgerView(viewing).known, true);
+	assert.equal(ledgerView(viewing).id, "sa-kid1");
+	assert.equal(ledgerView(viewing).task?.name, "kid 1");
+	assert.equal(isLiveLedgerTask(ledgerView(viewing).task), true);
+
+	const vanished = { ...base, viewing: "sa-gone" };
+	assert.equal(ledgerView(vanished).id, "sa-gone", "a vanished view id is still reported");
+	assert.equal(ledgerView(vanished).task, undefined);
+	assert.equal(isLiveLedgerTask(ledgerView(vanished).task), false);
+	assert.equal(isLiveLedgerTask({ ...base.tasks[0]!, state: "stopped" }), false);
+});

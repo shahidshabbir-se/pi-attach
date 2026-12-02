@@ -25,6 +25,7 @@ import {
 	sessionGuardManifestChain,
 } from "./session-guard.ts";
 import { readPiAttachTaskId, readSessionHeader } from "./session-tree.ts";
+import type { ControlResponse, PtyCommandInput } from "./pty-protocol.ts";
 import type { ChildLauncher } from "./tasks.ts";
 
 /**
@@ -97,6 +98,18 @@ export interface PtyRuntime {
 	readonly launcher: ChildLauncher;
 	/** The running child's mirrored terminal, while the Task is live. */
 	terminalFor(taskId: string): PtySessionLike | undefined;
+	/**
+	 * Send a control command to a live PTY child. Used to ask the child that
+	 * owns a nested Task to open, close or stop it; the Parent cannot own that
+	 * grandchild PTY itself.
+	 */
+	control(taskId: string, command: PtyCommandInput): Promise<ControlResponse>;
+	/**
+	 * Whether the Task's most recent child process is still running. A settled
+	 * Task's mirror can be released before the process has exited, so resuming
+	 * one must wait on the process, not on the mirror.
+	 */
+	childAlive(taskId: string): boolean;
 	/**
 	 * Open a finished Task's session in a new real Pi TUI.
 	 *
@@ -409,6 +422,7 @@ export function createPtyRuntime(options: PtyRuntimeOptions = {}): PtyRuntimeRes
 					return handle.pid;
 				},
 				...(handle.steer ? { steer: (message: string, mode?: "steer" | "queue") => handle.steer!(message, mode) } : {}),
+				control: (command: PtyCommandInput) => handle.control(command),
 				write: (data: string) => handle.write(data),
 				resize: (cols: number, rows: number) => handle.resize(cols, rows),
 				onData: (listener: (data: string) => void) => handle.onData(listener),
@@ -537,6 +551,18 @@ export function createPtyRuntime(options: PtyRuntimeOptions = {}): PtyRuntimeRes
 		runtime: {
 			launcher,
 			terminalFor: (taskId) => entries.get(taskId)?.session,
+			control: async (taskId, command) => {
+				const handle = entries.get(taskId)?.handle;
+				if (!handle) throw new Error("The Subagent is not running in a PTY.");
+				const response = await handle.control(command);
+				if (!response.success) throw new Error(response.error ?? `The Subagent rejected ${command.type}.`);
+				return response;
+			},
+			childAlive: (taskId) => {
+				const exit = childExits.get(taskId);
+				if (exit) return !exit.exited;
+				return entries.get(taskId)?.session.alive === true;
+			},
 			reopen,
 			reopenedFor: (taskId) => viewers.get(taskId),
 			closeReopened: async (taskId) => {

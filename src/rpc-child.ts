@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { readMemory } from "./agents.ts";
 import { ledgerPath, readLedger } from "./ledger.ts";
 import { createFilteredAgentDir } from "./mcp.ts";
+import { NestedSettleGate } from "./nested-settle.ts";
 import { formatToolCall } from "./render.ts";
 import { discardEmptySession, discardUnusedSession, isParentSessionFile, prepareChildSession, sessionOwnershipIssue } from "./session-tree.ts";
 import {
@@ -40,6 +41,14 @@ export interface RpcLauncherOptions {
 	spawnChild?: typeof spawn;
 	/** Grace period before SIGTERM, then before SIGKILL, in milliseconds. */
 	stopGraceMs?: number;
+	/**
+	 * Grace before a turn boundary with no live nested Tasks is trusted.
+	 * Overridable so tests can exercise the race without waiting 600ms.
+	 */
+	nestedGraceMs?: number;
+	/** Watchdog interval and cap for a held nested delivery. */
+	nestedHoldIntervalMs?: number;
+	nestedHoldLimitMs?: number;
 	/** Agent directory to mirror for MCP filtering; defaults to Pi's own. */
 	agentDir?: string;
 	/** The child's explicit session guard extension; overridable in tests. */
@@ -157,11 +166,15 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			let appendPrompt = true;
 			let filteredAgentDir: string | undefined;
 			const stopTimers: NodeJS.Timeout[] = [];
-			let holdTimer: NodeJS.Timeout | undefined;
-			let holdSince = 0;
 			let assistantText = "";
 			let assistantError: string | undefined;
 			let messageNumber = 0;
+			/** Incremented on every agent_start; identifies which run settled. */
+			let runGeneration = 0;
+			let runActive = false;
+			let settling = false;
+			/** Declared before `finish` so a preparation failure can dispose it. */
+			let nestedSettle: NestedSettleGate | undefined;
 
 			const emit = (event: ChildEvent) => {
 				if (stopped) return;
@@ -188,8 +201,8 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				// emit, clean up, or settle the file.
 				if (settled || stopped) return;
 				settled = true;
+				nestedSettle?.dispose();
 				for (const timer of stopTimers) clearTimeout(timer);
-				if (holdTimer) clearInterval(holdTimer);
 				request.emit(event);
 				child?.stdin?.end();
 				if (promptFile) fs.rmSync(promptFile, { force: true });
@@ -257,13 +270,60 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				child?.stdin?.write(`${JSON.stringify(command)}\n`);
 			};
 
-			const sendCommand = (command: Record<string, unknown>): Promise<RpcRecord> => {
+			const sendCommand = (command: Record<string, unknown>, timeoutMs?: number): Promise<RpcRecord> => {
 				const id = `cmd-${++requestId}`;
 				return new Promise((resolve) => {
-					pending.set(id, resolve);
+					let timer: NodeJS.Timeout | undefined;
+					if (timeoutMs !== undefined) {
+						timer = setTimeout(() => {
+							if (!pending.delete(id)) return;
+							// A status probe must not hold up a Delivery. The caller treats an
+							// unanswered probe as "unknown" and falls back to the ledger and
+							// lifecycle events.
+							resolve({ type: "response", success: false, error: `No answer to ${String(command.type)} in time.` });
+						}, timeoutMs);
+						timer.unref?.();
+					}
+					pending.set(id, (record) => {
+						if (timer) clearTimeout(timer);
+						resolve(record);
+					});
 					send({ ...command, id });
 				});
 			};
+
+			/**
+			 * A child that delegates is not finished when its first turn ends: its
+			 * nested Tasks deliver into its own session, which starts another turn,
+			 * and only that turn carries the child's real answer. The gate watches
+			 * the run lifecycle, Pi's control status and the nested ledger together;
+			 * a timer alone would truncate a delivery that starts late.
+			 */
+			const ledgerFile = ledgerPath(request.sessionDir, request.task.id);
+			nestedSettle = new NestedSettleGate(
+				{
+					liveNestedTasks: () =>
+						(readLedger(ledgerFile)?.tasks ?? []).filter((nested) => nested.state === "running" || nested.state === "queued").length,
+					closed: () => stopped || settled,
+					generation: () => runGeneration,
+					running: () => runActive,
+					status: async () => {
+						const state = await sendCommand({ type: "get_state" }, 1000);
+						if (state.success === false || !state.data) return undefined;
+						return {
+							running: state.data.isStreaming === true,
+							pending: typeof state.data.pendingMessageCount === "number" && state.data.pendingMessageCount > 0,
+						};
+					},
+					settle: (aborted) => settle(aborted),
+					emitActivity: (text) => emit({ kind: "activity", text }),
+				},
+				{
+					graceMs: options.nestedGraceMs,
+					holdIntervalMs: options.nestedHoldIntervalMs,
+					holdLimitMs: options.nestedHoldLimitMs,
+				},
+			);
 
 			const handleRecord = (record: RpcRecord) => {
 				if (record.type === "response") {
@@ -334,8 +394,19 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 						}
 						return;
 					}
+					case "agent_start": {
+						runGeneration += 1;
+						runActive = true;
+						nestedSettle?.runStarted();
+						return;
+					}
+					case "agent_end": {
+						runActive = false;
+						return;
+					}
 					case "agent_settled": {
-						void settleOrWaitForNested(record.aborted === true);
+						runActive = false;
+						nestedSettle?.agentSettled(record.aborted === true);
 						return;
 					}
 					case "extension_error": {
@@ -347,87 +418,60 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 			};
 
 			/**
-			 * A child that delegates is not finished when its first turn ends: its
-			 * nested Tasks deliver into its own session, which starts another turn,
-			 * and only that turn carries the child's real answer.
+			 * Tokens spent so far, so the Agent List can tick while the child works.
 			 */
-			let heldForNested = false;
-			const settleOrWaitForNested = (aborted: boolean): void => {
-				const ledgerFile = ledgerPath(request.sessionDir, request.task.id);
-				const liveTasks = () =>
-					(readLedger(ledgerFile)?.tasks ?? []).filter((nested) => nested.state === "running" || nested.state === "queued");
-
-				const finish = () => {
-					if (holdTimer) clearInterval(holdTimer);
-					holdTimer = undefined;
-					void settle(aborted);
-				};
-
-				const waiting = liveTasks();
-				if (waiting.length === 0) {
-					// After holding, the child's follow-up turn is the delivery: this
-					// agent_settled is that turn ending, so its answer is now current.
-					if (heldForNested) {
-						finish();
-						return;
-					}
-					// Otherwise one beat of grace, in case a nested Task just finished
-					// and has not reached the ledger yet.
-					setTimeout(() => {
-						if (!stopped && !settled && liveTasks().length === 0) finish();
-					}, 600);
-					return;
-				}
-
-				heldForNested = true;
-				holdSince ||= Date.now();
-				emit({
-					kind: "activity",
-					text: `waiting for ${waiting.length} nested task${waiting.length === 1 ? "" : "s"}`,
-				});
-				if (Date.now() - holdSince > 10 * 60_000) {
-					finish();
-					return;
-				}
-				holdTimer ??= setInterval(() => {
-					if (stopped || settled) {
-						if (holdTimer) clearInterval(holdTimer);
-						holdTimer = undefined;
-						return;
-					}
-					// Keep the activity line honest; the follow-up turn ends the hold.
-					const still = liveTasks();
-					if (still.length > 0) {
-						emit({ kind: "activity", text: `waiting for ${still.length} nested task${still.length === 1 ? "" : "s"}` });
-					}
-					if (Date.now() - holdSince > 10 * 60_000) finish();
-				}, 1000);
-			};
-
-			/** Tokens spent so far, so the Agent List can tick while the child works. */
 			const refreshUsage = async () => {
 				const stats = await sendCommand({ type: "get_session_stats" });
 				const usage = usageFromStats(stats.data);
 				if (usage) emit({ kind: "usage", usage });
 			};
 
-			const settle = async (aborted: boolean) => {
-				const [text, stats] = await Promise.all([
-					sendCommand({ type: "get_last_assistant_text" }),
-					sendCommand({ type: "get_session_stats" }),
-				]);
-				const reported = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
-				reportSessionFile(reported);
-				const answer = typeof text.data?.text === "string" ? text.data.text : assistantText;
-				if (assistantError) {
-					finish({ kind: "failed", error: assistantError, partial: answer });
-					return;
+			/**
+			 * Emit the Delivery only while the child still agrees that the run it
+			 * belongs to has ended and nothing else is queued. Returns false when a
+			 * follow-up started in the meantime, so the gate keeps watching.
+			 */
+			const settle = async (aborted: boolean): Promise<boolean> => {
+				if (settling || settled || stopped) return false;
+				settling = true;
+				const generation = runGeneration;
+				try {
+					const [text, stats, state] = await Promise.all([
+						sendCommand({ type: "get_last_assistant_text" }),
+						sendCommand({ type: "get_session_stats" }),
+						sendCommand({ type: "get_state" }, 1000),
+					]);
+					// Give an agent_start that is already in the pipe one turn of the event
+					// loop before committing. The status answer and the lifecycle record are
+					// written by the same child, so this closes the window where a follow-up
+					// began after the query was answered but before we read the query.
+					await new Promise((resolve) => setTimeout(resolve, 0));
+					const busy =
+						state.data?.isStreaming === true ||
+						(typeof state.data?.pendingMessageCount === "number" && state.data.pendingMessageCount > 0);
+					if (!settled && !stopped && (busy || runActive || runGeneration !== generation)) {
+						// A follow-up delivery is running or queued. Its own turn is the
+						// answer; emitting this turn's text would truncate it.
+						return false;
+					}
+					if (settled || stopped) return false;
+
+					const reported = typeof stats.data?.sessionFile === "string" ? stats.data.sessionFile : undefined;
+					reportSessionFile(reported);
+					const answer = typeof text.data?.text === "string" ? text.data.text : assistantText;
+					if (assistantError) {
+						finish({ kind: "failed", error: assistantError, partial: answer });
+						return true;
+					}
+					if (aborted && !answer.trim()) {
+						finish({ kind: "failed", error: "The subagent run was aborted before it produced an answer." });
+						return true;
+					}
+					finish({ kind: "settled", answer, usage: usageFromStats(stats.data) });
+					return true;
+				} finally {
+					settling = false;
 				}
-				if (aborted && !answer.trim()) {
-					finish({ kind: "failed", error: "The subagent run was aborted before it produced an answer." });
-					return;
-				}
-				finish({ kind: "settled", answer, usage: usageFromStats(stats.data) });
 			};
 
 			const handleDialog = async (record: RpcRecord) => {
@@ -567,6 +611,7 @@ export function createRpcLauncher(options: RpcLauncherOptions): ChildLauncher {
 				stop() {
 					if (stopped || settled) return;
 					stopped = true;
+					nestedSettle?.dispose();
 					try {
 						send({ type: "abort" });
 					} catch {

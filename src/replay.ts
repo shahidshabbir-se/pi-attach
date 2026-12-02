@@ -1,4 +1,5 @@
 import type { Task, TaskState, TranscriptItem, Usage } from "./tasks.ts";
+import { isThinkingLevel } from "./agents.ts";
 import { taskTitle } from "./tasks.ts";
 
 export interface ReplaySource {
@@ -16,6 +17,8 @@ interface HandleRecord {
 	title: string;
 	createdAt: number;
 	sessionFile?: string;
+	model?: string;
+	reasoning?: Task["reasoning"];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -45,6 +48,8 @@ export function replayTasks(source: ReplaySource): Task[] {
 			const title = typeof details.title === "string" ? details.title : taskTitle(agent);
 			const prompt = typeof details.prompt === "string" ? details.prompt : title;
 			const name = typeof details.name === "string" ? details.name : undefined;
+			const model = typeof details.model === "string" ? details.model : undefined;
+			const reasoning = isThinkingLevel(details.reasoning) ? details.reasoning : undefined;
 			handles.set(handle, {
 				handle,
 				agent,
@@ -52,6 +57,8 @@ export function replayTasks(source: ReplaySource): Task[] {
 				title,
 				createdAt: typeof message.timestamp === "number" ? message.timestamp : 0,
 				sessionFile: typeof details.sessionFile === "string" ? details.sessionFile : undefined,
+				model,
+				reasoning,
 			});
 			if (!snapshots.has(handle)) {
 				snapshots.set(handle, {
@@ -63,6 +70,8 @@ export function replayTasks(source: ReplaySource): Task[] {
 					state: "running",
 					createdAt: typeof message.timestamp === "number" ? message.timestamp : 0,
 					transcript: [],
+					...(model ? { model } : {}),
+					...(reasoning ? { reasoning } : {}),
 				});
 			}
 			continue;
@@ -78,6 +87,8 @@ export function replayTasks(source: ReplaySource): Task[] {
 	for (const snapshot of snapshots.values()) {
 		const known = handles.get(snapshot.id);
 		if (known?.sessionFile && !snapshot.sessionFile) snapshot.sessionFile = known.sessionFile;
+		if (!snapshot.model && known?.model) snapshot.model = known.model;
+		if (!snapshot.reasoning && known?.reasoning) snapshot.reasoning = known.reasoning;
 		if (!snapshot.prompt) snapshot.prompt = known?.title ?? snapshot.title;
 		// Entries written before names were persisted have no name of their own,
 		// so recover it from the `task` tool result that started the Task.
@@ -130,6 +141,9 @@ function asSnapshot(data: Record<string, unknown>): Task | undefined {
 	if (typeof data.partial === "string") task.partial = data.partial;
 	if (typeof data.sessionFile === "string") task.sessionFile = data.sessionFile;
 	if (isRecord(data.usage)) task.usage = data.usage as Usage;
+	if (typeof data.model === "string") task.model = data.model;
+	if (typeof data.requestedModel === "string") task.requestedModel = data.requestedModel;
+	if (isThinkingLevel(data.reasoning)) task.reasoning = data.reasoning;
 	return task;
 }
 

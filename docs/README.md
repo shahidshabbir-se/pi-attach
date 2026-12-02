@@ -31,6 +31,7 @@ Start with the behaviour, then the decisions behind it.
 13. [0013](./adr/0013-pty-is-the-default-transport.md) — PTY is the default transport, with an RPC fallback
 14. [0014](./adr/0014-escape-follows-claudes-two-stage-focus.md) — Escape follows Claude's two-stage focus
 15. [0015](./adr/0015-child-sessions-are-discoverable-in-the-resume-tree.md) — child sessions are discoverable in `/resume`'s tree
+16. [0016](./adr/0016-nested-resume-goes-through-its-owner.md) — a finished nested Task resumes through its owner
 
 ## Deliberately not built
 
@@ -42,6 +43,7 @@ Each of these is a decision, not an omission, and the ADRs carry the reasoning:
 - **Per-agent MCP credentials** — servers are filtered by connection, not re-credentialed ([ADR 0011](./adr/0011-per-agent-limits-are-declared-in-the-agent-file.md)).
 - **Memory as a store** — `memory` is file contents in the prompt, not a searchable history.
 - **Shared budgets across a nested tree** — concurrency and `maxTokensPerTask` are per registry ([ADR 0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md)).
+- **Rehydrating an exited owner to resume its nested Tasks** — a fresh child process cannot prove it owns those sessions, so the row is gone instead ([ADR 0016](./adr/0016-nested-resume-goes-through-its-owner.md)).
 
 ## Running the tests
 

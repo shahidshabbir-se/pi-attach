@@ -27,7 +27,7 @@ A finished Task keeps its row only while you are viewing it; otherwise it leaves
 
 Selecting a Task opens it in place. The reconstructed view replaces the visible conversation and keeps the editor, both widget rows and the footer; the inline PTY view replaces the editor and keeps the Parent transcript, Agent List and footer.
 
-With the default PTY transport, selecting a live Task gives the child the whole area the Parent uses for its own conversation and editor, so the child looks and behaves like the main agent: its own transcript, input, status and footer, with the Parent Agent List still below it. There is no second header or footer around the child. The list keeps focus when the child opens, as Claude's does: `↑`/`↓` move the selection, `Enter` switches to the selected Task (or selects `main` to return), and `Esc` only blurs the list. Once the child owns focus, `Esc` stops a live child; a child that is showing a dialog or a running turn's `esc to interrupt` hint gets the key instead, and a finished viewer closes. `Ctrl-]` always returns to the Parent while the child keeps running, and a Task that settles closes its inline view so the Delivery is not held behind a finished child. Keys, paste, wheel and clicks go to the child. If the mirror cannot expose screen cells, the same child is shown through the full-screen handoff instead. If PTY is unavailable, `handoff` is false, or the terminal cannot be composited or handed over, Attach shows the reconstructed transcript described below.
+With the default PTY transport, selecting a live Task gives the child the whole area the Parent uses for its own conversation and editor, so the child looks and behaves like the main agent: its own transcript, input, status and footer, with the Parent Agent List still below it. There is no second header or footer around the child. While the child is composed, its own Agent List is hidden and the nested tree belongs to the Parent list, so the two lists are never drawn on top of each other. The list keeps focus when the child opens, as Claude's does: `↑`/`↓` move the selection, `Enter` switches to the selected Task (or selects `main` to return), nested rows open through the child that owns them, and `Esc` only blurs the list. `↓` on the child's empty editor returns to the list on `main`; from `main`, `↑` leaves the list for the child's input. `x` on the row already on screen is typing — it blurs into that child instead of stopping it — while `x` on another live row is the explicit stop. Once the child owns focus, `Esc` stops a live child (or the nested Task shown in it); a child that is showing a dialog or a running turn's `esc to interrupt` hint gets the key instead, and a finished viewer closes. `Ctrl-]` always returns to the Parent while the child keeps running, and a Task that settles closes its inline view so the Delivery is not held behind a finished child. Keys, paste, wheel and clicks go to the child. If the mirror cannot expose screen cells, the same child is shown through the full-screen handoff instead; that path leaves the child's own Agent List visible, because the Parent list is not on screen. If PTY is unavailable, `handoff` is false, or the terminal cannot be composited or handed over, Attach shows the reconstructed transcript described below.
 
 ```
 ◇ Explore · List ADR files in docs                          (Parent transcript)
@@ -98,7 +98,7 @@ Hit-testing is unit-tested against the rendered layout. Delivery of mouse events
 | `glyphs` | `◌ ✓ ✗ ■` | Per-state glyphs, for icon fonts |
 | `models` | `{}` | Named model roles, e.g. `{ "fast": "provider/model" }` |
 | `agentModels` | `{}` | Role or model per agent name; `"*"` is the default |
-| `forceModel` | unset | Role or id forced onto every Subagent, ignoring files and requests |
+| `forceModel` | unset | Role or id forced onto every Subagent; role requests are forced, a conflicting per-Task exact model is rejected |
 | `budget.maxTokensPerTask` | unset | Stop a Task that spends more than this |
 | `agentLimits` | `{}` | Per-agent limits that override the agent file, e.g. `{ "Explore": { "maxTurns": 30 } }`; `"*"` is the default |
 | `worktree.enabled` | `true` | Kill switch for worktree isolation; `false` runs every Task in the Parent's directory |
@@ -120,7 +120,7 @@ The Delivery states the things that are easy to get wrong: a worktree is a worki
 
 ## Nested rows
 
-With `nesting.maxDepth` above `1`, a child's own Tasks appear under it, indented, while they are live:
+With `nesting.maxDepth` above `1`, a child's own Tasks appear under it, indented, while they are live. A finished nested Task keeps its row while the child that spawned it is still running:
 
 ```
 main
@@ -128,7 +128,9 @@ main
   └ ● Explore  List files                                   running · 15s · 2.1k tok
 ```
 
-`(+N)` counts the live descendants a Task has. A nested row is informational: its transcript lives in another process, so it cannot be attached to or stopped from here — select its parent Task instead. A child that delegated is held open until its follow-up turn carries the nested result, which is why the parent row keeps saying `running` after the child's first turn ends.
+`(+N)` counts the descendants a Task has. The parent row is the one to attach to or stop directly. Nested rows are selectable under the PTY transport: `Enter` asks the child that owns the nested PTY to open a live one, `x` stops that nested Task through its owner, and `Esc` on a focused nested screen stops the nested Task rather than its parent. While a child is composed inline its own Agent List is hidden, so the tree is drawn once by the Parent; leaving the child restores it. With RPC the rows stay informative, because there is no child PTY to route to. A child that delegated is held open until its follow-up turn carries the nested result, which is why the parent row keeps saying `running` after the child's first turn ends.
+
+`Enter` on a **finished** nested row asks for a fresh instruction, and the hint above the list says `enter resume` instead of `enter view`. The prompt names the destination — `Resume Explore · List files in its own session, through General-purpose · Nested check` — because the text goes into the nested Task's session, not to the child whose screen is nearby. The instruction is routed to the child that spawned the Task; that child continues the Task's own session with the same model, reasoning level, depth and worktree, and the answer arrives in the child's session. The child refuses a nested Task that is still running (two writers), has no saved session, is open in a real Pi TUI viewer, or whose previous process has not exited, and the refusal is shown as a notification. Rows are read from the child's published ledger, so a row that lags behind reality is answered by the owner rather than trusted by the Parent. Once the child finishes, its nested rows are gone and those sessions are reachable only through Pi's own `/resume`; the Parent never adopts them.
 
 ## /agents
 
@@ -146,14 +148,14 @@ Enter Attaches to that Task; under PTY it opens the child's screen inline (or ta
 
 | Key | Where | Effect |
 |---|---|---|
-| `↓` on an empty editor | Agent List | Focus the list |
-| `↑` `↓` | Agent List | Move the selection |
-| `Enter` | Agent List | View the selected Task, or `main` to return |
-| `x` | Agent List | Stop the selected Task |
+| `↓` on an empty editor | Agent List | Focus the list (`main` from a child editor; the viewed Task from the Parent editor) |
+| `↑` `↓` | Agent List | Move the selection; `↑` on `main` leaves the list for the editor |
+| `Enter` | Agent List | View the selected Task, open a live nested Task, resume a finished nested one through its owner, or `main` to return |
+| `x` | Agent List | Stop another selected live Task (or nested Task through its owner); on the row already on screen, type `x` into that child instead |
 | `Esc` | Agent List | Leave the list; a live child keeps running |
 | `Enter` | Subagent view | Steer, queue (per `messageMode`), or resume a finished Subagent with that text |
 | `↓` | Subagent view | Focus the Agent List |
-| `Esc` | Subagent view | Stop a focused live child; return to the Parent otherwise |
+| `Esc` | Subagent view | Stop a focused live child or nested Task; return to the Parent otherwise |
 | `↑` `↓` | Inline child view | Move the Agent List selection; `Enter` switches, `Esc` blurs the list |
 | `Esc` | Inline child view | Stop the focused live child; a finished viewer closes. Child dialogs and `esc to interrupt` keep the key |
 | `Ctrl-]` | PTY view | Return to the Parent; a live child keeps running, a finished viewer closes |
@@ -165,11 +167,13 @@ Terminals using the Kitty keyboard protocol send a release event for every press
 
 ## Known limits
 
+- Nested Attach and nested resume work one level deep: the Parent routes to its direct child's own Tasks, which is exactly what `nesting.maxDepth: 2` (the default) produces. Both need the PTY transport, because the nested PTY and its session belong to that child; RPC nested rows are display-only. Deeper configured descendants are not routed from the Parent.
+- A finished nested Task can be resumed only while the child that spawned it is running. A finished (or held-open finished) child is not a route: its rows go away with it, there is no rehydration, and the Parent never adopts the nested session. The new instruction is a single-line dialog, and a nested Task the owner has already pruned from its own list cannot be resumed.
 - The view swap depends on Pi's internal layout; it refuses to draw and warns when the layout is unrecognised.
 - PTY views only exist in Pi's interactive TUI; RPC and print parents use the reconstructed transcript.
 - The inline child screen is an emulated viewport: text, colours and cursor are reproduced, but images, OSC 8 links, OSC 52 clipboard writes, terminal title/bell side effects, IME cursor placement and a child's alternate-screen scrollback are not. A mirror without cell snapshots falls back to the full-screen handoff instead of failing. Native pickers are recognised from their title and filter hints inside the child's editor slot, so a transcript line that happens to mention `/resume` is not read as an open dialog; `x` remains the explicit stop.
 - The footer always describes the Parent session.
-- `Esc` stops a focused live child, as Claude does. A child dialog, its native `/resume` picker or an `esc to interrupt` hint keeps the key, but that guard is a heuristic over the child's editor slot (the bottom-most rule-delimited block, where Pi mounts dialogs) and the last rows of its screen; transcript rows never count as an open dialog. A forwarded RPC dialog owns the keyboard while it is open. `x` in the Agent List is the explicit stop. When the Agent List is blurred, Up/Down reach the child's own picker, editor and autocomplete instead of moving the list.
+- `Esc` stops a focused live child, as Claude does. A child dialog, its native `/resume` picker or an `esc to interrupt` hint keeps the key, but that guard is a heuristic over the child's editor slot (the bottom-most rule-delimited block, where Pi mounts dialogs) and the last rows of its screen; transcript rows never count as an open dialog. A forwarded RPC dialog owns the keyboard while it is open. `x` in the Agent List is the explicit stop for another live row; on the row already on screen it is typing for that child. When the Agent List is blurred, Up/Down reach the child's own picker, editor and autocomplete instead of moving the list.
 - A resumed Subagent reuses the prompt persisted in its session; `--append-system-prompt` is only applied when the session has no recorded prompt (legacy or header-only), so edits to the agent file normally affect new Tasks only (ADR 0008).
 - Child sessions live in the Parent's session directory so `/resume` can show them threaded under it. The Parent's own `/resume` refuses a child that is still live, held, or open in a viewer, then allows it once finished. Opening a finished one directly with `/resume` (or `pi -c`) is a plain Pi session: it keeps the history, but pi-attach is not relaunching it, so the agent's `--tools`, `--no-extensions`, `--no-mcp`, `--agent-dir`, model, thinking, skill and hook flags are not guaranteed to be applied. Use the Agent List when those restrictions matter.
 - A child's `/resume` can see the Parent and siblings because they share a session directory. pi-attach allows only sessions it can prove belong to that child — `/new`, its current and remembered sessions, and their forks — and refuses the Parent, siblings, lateral `/new` roots, and other unowned sessions at `session_before_switch`. A live manifest is checked before an unreadable header. A reopened real-TUI viewer and an RPC child load the same guard.

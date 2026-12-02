@@ -8,6 +8,10 @@ import { missingServers } from "./mcp.ts";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
+export function isThinkingLevel(value: unknown): value is ThinkingLevel {
+	return typeof value === "string" && THINKING_LEVELS.includes(value as ThinkingLevel);
+}
+
 /**
  * What an agent file may bound. Every field maps onto something a child Pi can
  * actually be told at launch, so none of them is decorative.
@@ -234,7 +238,7 @@ export function resolveLimits(
 	if (merged.maxTurns !== undefined && (!Number.isFinite(merged.maxTurns) || merged.maxTurns <= 0)) {
 		return { error: `${agent.name}: maxTurns must be a positive number, got ${JSON.stringify(merged.maxTurns)}.` };
 	}
-	if (merged.effort !== undefined && !THINKING_LEVELS.includes(merged.effort)) {
+	if (merged.effort !== undefined && !isThinkingLevel(merged.effort)) {
 		return { error: `${agent.name}: effort "${merged.effort}" is not a thinking level. Use one of ${THINKING_LEVELS.join(", ")}.` };
 	}
 

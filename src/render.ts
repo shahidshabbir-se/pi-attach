@@ -31,6 +31,12 @@ export type AgentRow =
 			hovered?: boolean;
 			/** 1 for a nested Task, drawn under its Parent's row. */
 			depth?: number;
+			/**
+			 * The Agent List key this row selects. Direct Tasks use their id; a
+			 * nested row names its owner and the nested Task, because the Parent
+			 * has to route Enter and x through that owner.
+			 */
+			hitId?: string;
 			/** How many Tasks this one spawned, shown as `(+N)` on its own row. */
 			descendants?: number;
 	  };
@@ -281,8 +287,8 @@ export function agentListLayout(
 		const count = row.descendants ? env.style.fg("dim", ` (+${row.descendants})`) : "";
 		const left = env.fit(`${marker}${indent}${glyph} ${agentName}${label}${count}`, Math.max(1, width - suffixWidth - 2));
 		const gap = " ".repeat(Math.max(2, width - measure(left) - suffixWidth));
-		lines.push(highlight(env.fit(`${left}${gap}${meta}`, width), depth === 0 && Boolean(row.hovered)));
-		hit.push(depth > 0 ? null : task.id);
+		lines.push(highlight(env.fit(`${left}${gap}${meta}`, width), Boolean(row.hovered)));
+		hit.push(row.hitId ?? task.id);
 	}
 
 	const hiddenBelow = tasks.length - (start + visible.length);
@@ -310,6 +316,8 @@ export interface AgentListHintOptions {
 	childFocused?: boolean;
 	/** The selected Task (or viewed child) is running or queued. */
 	liveSelection?: boolean;
+	/** The selected row is a finished nested Task whose owner can resume it. */
+	resumeSelection?: boolean;
 	/** Number of live Tasks, for the unfocused summary. */
 	activeCount?: number;
 }
@@ -317,7 +325,8 @@ export interface AgentListHintOptions {
 export function agentListHint(options: AgentListHintOptions): string | undefined {
 	const live = options.liveSelection === true;
 	if (options.focused) {
-		const parts = ["↑↓ select", options.childOpen ? "enter switch" : "enter view"];
+		const enter = options.resumeSelection ? "enter resume" : options.childOpen ? "enter switch" : "enter view";
+		const parts = ["↑↓ select", enter];
 		if (live) parts.push("x stop");
 		parts.push(options.childOpen ? "esc focus child" : "esc close list");
 		return parts.join(" · ");

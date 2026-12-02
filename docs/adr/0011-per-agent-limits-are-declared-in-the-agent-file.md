@@ -8,7 +8,7 @@ The shipped mechanism is a **mirrored agent directory**: the child gets `--agent
 
 The cost is real and recorded here: the mirror depends on symlinks (plain files are copied where symlinks are unavailable), and a name that no config defines fails the launch rather than silently running with no MCP tools.
 
-Limits are declared **in the agent file**, with `agentLimits[<name>]` in config as an override, matching how `agentModels` beats `model:`. A per-Task argument is deliberately absent: the Parent already chooses the agent and the model, and a third dimension of launch configuration would be a way to smuggle escalation past a file that the human wrote.
+Limits are declared **in the agent file**, with `agentLimits[<name>]` in config as an override, matching how `agentModels` beats `model:`. A per-Task argument is deliberately absent for capabilities: the Parent already chooses the agent and the model, and a way to add skills, MCP servers, hooks or memory per Task would be a way to smuggle escalation past a file that the human wrote. `reasoning` is the exception: it tunes the model capability the Parent already chose and is validated against that model, rather than adding access.
 
 Errors fail the Task before it launches, naming the agent and the field: an unknown thinking level, a skill directory that does not exist, a hook or memory file that is missing. A limit that silently does nothing is worse than a Task that does not start, because the user believes they asked for something.
 

@@ -85,6 +85,42 @@ test("a Task with no recorded name falls back to its title", () => {
 	assert.equal(tasks[0]?.name, "Map the repo");
 });
 
+test("a persisted Task keeps its model and per-Task reasoning across replay", () => {
+	const tasks = replayTasks({
+		entries: [
+			toolResult({ handle: "sa-7", agent: "explore", title: "Map the repo", prompt: "Map the repo", model: "provider/exact", reasoning: "high" }),
+			snapshot({
+				id: "sa-7",
+				agent: "explore",
+				title: "Map the repo",
+				prompt: "Map the repo",
+				state: "done",
+				model: "provider/exact",
+				requestedModel: "fast",
+				reasoning: "high",
+			}),
+		],
+		readTranscriptFile: () => undefined,
+	});
+
+	assert.equal(tasks[0]?.model, "provider/exact");
+	assert.equal(tasks[0]?.requestedModel, "fast");
+	assert.equal(tasks[0]?.reasoning, "high");
+});
+
+test("a live Task's tool result carries model and reasoning when no terminal entry exists", () => {
+	const tasks = replayTasks({
+		entries: [
+			toolResult({ handle: "sa-8", agent: "explore", title: "Map the repo", prompt: "Map the repo", state: "running", model: "provider/exact", reasoning: "low" }),
+		],
+		readTranscriptFile: () => undefined,
+	});
+
+	assert.equal(tasks[0]?.state, "stopped");
+	assert.equal(tasks[0]?.model, "provider/exact");
+	assert.equal(tasks[0]?.reasoning, "low");
+});
+
 test("a missing transcript file is marked, not silently empty", () => {
 	const tasks = replayTasks({
 		entries: [

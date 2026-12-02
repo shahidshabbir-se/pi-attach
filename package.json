@@ -1,6 +1,6 @@
 {
   "name": "pi-attach",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Subagents for Pi you can attach to — live transcripts, steering and resume, drawn by Pi's own TUI.",
   "keywords": [
     "pi-package",
@@ -45,6 +45,9 @@
   ],
   "scripts": {
     "test": "node --test 'test/*.test.ts'",
+    "test:live-focus": "PI_SUBAGENTS_LIVE=1 node --test test/live-focus.test.ts",
+    "test:nested-resume": "python3 test/nested-resume-e2e.py",
+    "test:nested-keys": "python3 test/nested-keys-e2e.py",
     "test:tui": "python3 test/tui-probe.py",
     "test:tui-input": "python3 test/tui-input-probe.py",
     "check": "bun build index.ts --target node --packages external --outfile /tmp/pi-attach-build.js",

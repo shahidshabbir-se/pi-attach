@@ -348,6 +348,12 @@ const PARENT_SESSION_ENV = [
 	"PI_MODEL",
 	"PI_REASONING_LEVEL",
 	"OSC7577_TOKEN",
+	// A nested PTY is not the Herdr pane owner. Inheriting its identity makes
+	// the child's state extension report against and freeze the parent's pane.
+	"HERDR_ENV",
+	"HERDR_PANE_ID",
+	"HERDR_WORKSPACE_ID",
+	"HERDR_TAB_ID",
 ] as const;
 
 export function childEnvironment(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

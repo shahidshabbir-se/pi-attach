@@ -106,16 +106,49 @@ test("model roles resolve in Claude's layer order", () => {
 	assert.deepEqual(resolveModel("Solo", undefined, { models: {}, agentModels: {} }), { source: "inherit" });
 });
 
-test("forceModel overrides every other layer", () => {
-	const config = { models: { fast: "cliproxyapi/gemini-3-flash", forced: "cliproxyapi/gpt-6-sol" }, agentModels: { Explore: "fast" }, forceModel: "forced" };
-	assert.deepEqual(resolveModel("Explore", "inherit", config, "fast"), { model: "cliproxyapi/gpt-6-sol", source: "forced", role: "forced" });
+test("a per-Task model is either a declared role or an exact provider/model-id", () => {
+	const config = { models: { fast: "provider/fast" }, agentModels: {} };
+	assert.deepEqual(resolveModel("Solo", undefined, config, "fast"), { model: "provider/fast", source: "request", role: "fast" });
+	assert.deepEqual(resolveModel("Solo", undefined, config, "provider/exact"), { model: "provider/exact", source: "request", exact: true });
+	assert.deepEqual(resolveModel("Solo", undefined, config, " vendor/model-id "), { model: "vendor/model-id", source: "request", exact: true });
+	assert.deepEqual(resolveModel("Solo", undefined, config, "provider/model:high"), { model: "provider/model:high", source: "request", exact: true });
 });
 
-test("a raw model id is passed through, and an unknown requested role warns", () => {
-	assert.equal(resolveModel("Solo", "provider/raw-id", { models: {}, agentModels: {} }).model, "provider/raw-id");
-	const unknown = resolveModel("Solo", undefined, { models: {}, agentModels: {} }, "turbo");
-	assert.equal(unknown.model, undefined);
-	assert.match(unknown.warning ?? "", /Unknown model role "turbo"/);
+test("an unknown or malformed per-Task model fails instead of falling back", () => {
+	const config = { models: { fast: "provider/fast" }, agentModels: {} };
+	for (const request of ["turbo", "provider/", "/model", "provider/model with space", ""]) {
+		const resolution = resolveModel("Solo", undefined, config, request);
+		assert.equal(resolution.model, undefined, `${JSON.stringify(request)} must not resolve to a fallback model`);
+		assert.match(resolution.error ?? "", /role|provider\/model-id|thinking-level|whitespace|empty/i);
+	}
+});
+
+test("forceModel keeps forcing roles but refuses to override an explicit exact model", () => {
+	const config = {
+		models: { fast: "cliproxyapi/gemini-3-flash", forced: "cliproxyapi/gpt-6-sol" },
+		agentModels: { Explore: "fast" },
+		forceModel: "forced",
+	};
+	// Role requests are still forced, preserving the original forceModel contract.
+	assert.deepEqual(resolveModel("Explore", "inherit", config, "fast"), {
+		model: "cliproxyapi/gpt-6-sol",
+		source: "forced",
+		role: "forced",
+	});
+	assert.deepEqual(resolveModel("Explore", "inherit", config, "inherit"), {
+		model: "cliproxyapi/gpt-6-sol",
+		source: "forced",
+		role: "forced",
+	});
+
+	const exactConflict = resolveModel("Explore", "inherit", config, "provider/exact");
+	assert.equal(exactConflict.model, undefined);
+	assert.match(exactConflict.error ?? "", /forceModel.*would override/i);
+
+	const same = resolveModel("Explore", "inherit", config, "cliproxyapi/gpt-6-sol");
+	assert.equal(same.model, "cliproxyapi/gpt-6-sol");
+	assert.equal(same.source, "forced");
+	assert.equal(same.exact, true);
 });
 
 test("a token budget is read from config.json", () => {

@@ -91,8 +91,8 @@ Pi has many providers and models, so agent files name a **role** and the config 
 
 Resolution order for a Task, mirroring Claude Code's layering:
 
-1. **`forceModel`** — a deliberate “one model for every Subagent” switch; it ignores everything below
-2. the **`model` role the Parent passes** to `task({ agent, prompt, model })` — roles only, never raw ids
+1. **`forceModel`** — a deliberate “one model for every Subagent” switch; it applies to every layer below
+2. the **`model` the Parent passes** to `task({ agent, prompt, model })` — a declared role or an exact `provider/model-id`
 3. **`agentModels[<agent name>]`** — an explicit override for that agent
 4. **`model:` in the agent file**
 5. **`agentModels["*"]`** — the default for agents that say nothing
@@ -100,9 +100,11 @@ Resolution order for a Task, mirroring Claude Code's layering:
 
 `inherit` is a keyword at any of these layers and stops the search, so an agent can opt out of a `"*"` default on purpose.
 
-A value that is not a declared role is passed through as a raw `provider/model` id, so `model: cliproxyapi/gemini-3-flash` works without declaring anything.
+A value in `config.json` or an agent file that is not a declared role is passed through as a raw `provider/model` id, so `model: cliproxyapi/gemini-3-flash` works without declaring anything. The per-Task `model` argument is stricter: it accepts a declared role or an exact `provider/model-id`, never a bare id. There is no fuzzy matching and no fallback at that layer.
 
-**Unknown models.** A role the Parent invents is ignored with a warning and the next layer applies. A role or id from `config.json` or an agent file that this Pi cannot run **fails the Task at launch**, naming the layer and the id, so a typo costs nothing.
+**Unknown models.** A per-Task model that is neither declared nor available **fails the Task before launch**, naming the request, so a typo cannot quietly become a different model. A role or id from `config.json` or an agent file that this Pi cannot run fails the same way and names its layer. `forceModel` still forces role requests, but if it would override an explicit per-Task `provider/model-id`, that conflict is an error rather than a silent replacement; naming the forced model explicitly is allowed.
+
+**Reasoning.** `task({ agent, prompt, reasoning })` sets that Task's thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. It overrides the agent's `effort`, is passed as `--thinking` on both PTY and RPC children, and is kept when the Task is resumed. The level is checked against the selected model's supported levels before launch; Pi clamps an unsupported level, so pi-attach rejects it instead of silently running at a different effort. If the Task would otherwise inherit the Parent's model, that model is recorded for the Task so the validated model is the one that runs, including on resume. A per-Task reasoning level is the one launch limit the Parent may pass; capabilities such as `skills`, `mcpServers`, `hooks` and `memory` remain authored by the human in the agent file.
 
 Inheritance is the reason a "cheap" subagent can quietly cost as much as the Parent: an `Explore` agent on the Parent's Opus model does the same reading at the same price. Mapping the two bundled agents to `fast` is the fix, and it is a config change rather than an edit to the agent files — which is why the shipped definitions carry no `model:`.
 
@@ -125,7 +127,7 @@ Raise it to delegate deeper:
 { "nesting": { "maxDepth": 2 } }
 ```
 
-A child that delegates is not finished when its first turn ends: it publishes its own Task list to a ledger, the Parent draws those Tasks as indented rows with a `(+N)` count, and the Parent waits until the child's follow-up turn — the one that carries the nested result — before settling. See [ADR 0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md).
+A child that delegates is not finished when its first turn ends: it publishes its own Task list to a ledger, the Parent draws those Tasks as indented rows with a `(+N)` count, and the Parent waits until the child's follow-up turn — the one that carries the nested result — before settling. A finished nested Task can be resumed from the Agent List while that child is still running: the root sends the fresh instruction to the child, which continues the nested Task's own session at its own depth with its own model and worktree, and refuses if the nested Task is still live or its previous process has not exited. Once the child finishes, its nested rows and that route are gone; the Parent never adopts the session. See [ADR 0012](./adr/0012-nesting-is-a-depth-limit-a-visible-tree-and-a-wait.md).
 
 ## Sessions and `/resume`
 

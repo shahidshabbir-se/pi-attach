@@ -213,20 +213,31 @@ function hintRows(plain: readonly string[]): string[] {
 	return [...plain.slice(top, bottom + 1), ...tail];
 }
 
-/** True only when the child's editor slot is visibly empty; unknown layouts fail closed. */
-export function screenHasEmptyEditor(lines: readonly string[]): boolean {
+/** A single-line editor can yield Down even with a draft; multiline editors and unknown layouts keep it. */
+export function screenHasNavigableEditor(lines: readonly string[]): boolean {
 	const plain = plainLines(lines);
 	const rules: number[] = [];
 	plain.forEach((line, index) => { if (isRuleRow(line)) rules.push(index); });
 	if (rules.length < 2 || screenHasExplicitDialog(lines)) return false;
 	const top = rules[rules.length - 2]!;
 	const bottom = rules[rules.length - 1]!;
-	return plain.slice(top + 1, bottom).every((line) => line.trim() === "");
+	const editorRows = plain.slice(top + 1, bottom);
+	// Pi renders autocomplete suggestions below the lower editor border.
+	// Their selection marker owns the arrows even when the draft is one line.
+	const below = plain.slice(bottom + 1);
+	if (below.some((line) => /^\s*[→❯]\s+\S/.test(line))) return false;
+	return editorRows.length === 1;
 }
 
 /** Whether the child's keyboard-owning rows advertise `hint` or a picker header. */
 function screenShowsHint(plain: readonly string[], hint: RegExp): boolean {
-	return hintRows(plain).some(
+	const rules: number[] = [];
+	plain.forEach((line, index) => { if (isRuleRow(line)) rules.push(index); });
+	// Pi's editor autocomplete is rendered below its lower border. It owns Esc
+	// as well as arrows, despite not advertising a dismiss hint.
+	const autocomplete = rules.length >= 2 && plain.slice(rules[rules.length - 1]! + 1)
+		.some((line) => /^\s*[→❯]\s+\S/.test(line));
+	return autocomplete || hintRows(plain).some(
 		(line) => hint.test(line) || SESSION_PICKER_TITLE_RE.test(line) || SESSION_PICKER_HINT_RE.test(line),
 	);
 }
@@ -513,8 +524,8 @@ export class PtyCompositeView implements Component {
 	}
 
 	/** Whether Down can safely return focus to the Parent list. */
-	hasEmptyEditor(): boolean {
-		return screenHasEmptyEditor(this.lastFrame?.lines ?? []);
+	hasNavigableEditor(): boolean {
+		return screenHasNavigableEditor(this.lastFrame?.lines ?? []);
 	}
 
 	/** Whether a real dialog is open, excluding a running turn's interrupt hint. */

@@ -92,6 +92,17 @@ export interface GetLastAssistantTextCommand {
 	id: string;
 }
 
+/**
+ * A child's live run state. The Parent's settlement logic needs the same two
+ * facts Pi's RPC `get_state` exposes: whether a run is streaming and whether a
+ * delivery is queued behind it. Without this, a launcher can only guess from
+ * timers and would truncate a late nested delivery.
+ */
+export interface GetStateCommand {
+	type: "get_state";
+	id: string;
+}
+
 export interface ShutdownCommand {
 	type: "shutdown";
 	id: string;
@@ -102,6 +113,53 @@ export interface PingCommand {
 	id: string;
 }
 
+/**
+ * Nested control is routed through the child that owns the nested Task. The
+ * Parent never has the nested PTY, so it asks the child's own pi-attach UI to
+ * open, close or stop one of the child's Tasks. These commands are only valid
+ * on a live PTY child; the child replies after its UI has acted.
+ */
+export interface NestedAttachCommand {
+	type: "nested_attach";
+	id: string;
+	taskId: string;
+}
+
+export interface NestedDetachCommand {
+	type: "nested_detach";
+	id: string;
+}
+
+export interface NestedStopCommand {
+	type: "nested_stop";
+	id: string;
+	taskId: string;
+}
+
+/**
+ * Continue a finished nested Task in its own session. Only the child that owns
+ * the nested registry and session file may launch it, so the Parent sends the
+ * fresh instruction here and reports the child's answer. A live nested Task is
+ * refused by the child rather than given a second writer.
+ */
+export interface NestedResumeCommand {
+	type: "nested_resume";
+	id: string;
+	taskId: string;
+	message: string;
+}
+
+/**
+ * A composed child must not draw its own Agent List under its Parent's list.
+ * The Parent hides it only while the composite view owns the child's screen;
+ * the full-screen handoff and the child's own direct use keep it visible.
+ */
+export interface EmbeddedListCommand {
+	type: "embedded_list";
+	id: string;
+	visible: boolean;
+}
+
 export type PtyCommand =
 	| PromptCommand
 	| SteerCommand
@@ -109,8 +167,21 @@ export type PtyCommand =
 	| AbortCommand
 	| GetSessionStatsCommand
 	| GetLastAssistantTextCommand
+	| GetStateCommand
 	| ShutdownCommand
-	| PingCommand;
+	| PingCommand
+	| NestedAttachCommand
+	| NestedDetachCommand
+	| NestedStopCommand
+	| NestedResumeCommand
+	| EmbeddedListCommand;
+
+/** A command before the transport assigns its request id. */
+export type PtyCommandInput = PtyCommand extends infer Command
+	? Command extends PtyCommand
+		? Omit<Command, "id">
+		: never
+	: never;
 
 export type PtyCommandType = PtyCommand["type"];
 
@@ -181,8 +252,14 @@ const COMMAND_TYPES = new Set<PtyCommandType>([
 	"abort",
 	"get_session_stats",
 	"get_last_assistant_text",
+	"get_state",
 	"shutdown",
 	"ping",
+	"nested_attach",
+	"nested_detach",
+	"nested_stop",
+	"nested_resume",
+	"embedded_list",
 ]);
 
 const CHILD_MESSAGE_TYPES = new Set<string>(["hello", "ready", "response", "log", "event", "goodbye"]);

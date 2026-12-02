@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { isKeyRelease, ListSelection } from "../src/keys.ts";
+import { isKeyRelease, listStopAction, listUpAction, ListSelection } from "../src/keys.ts";
 
 test("Kitty key releases are not treated as presses", () => {
 	assert.equal(isKeyRelease("\x1b[1;129:3B"), true, "down release");
@@ -9,6 +9,27 @@ test("Kitty key releases are not treated as presses", () => {
 	assert.equal(isKeyRelease("\x1b[1;129:2B"), false, "down repeat");
 	assert.equal(isKeyRelease("\x1b[B"), false, "plain down");
 	assert.equal(isKeyRelease("\r"), false);
+});
+
+test("Up on main leaves the list, while lower rows move the selection", () => {
+	assert.equal(listUpAction(0), "blur", "main is the way back to the editor");
+	assert.equal(listUpAction(1), "move");
+	assert.equal(listUpAction(3), "move");
+});
+
+test("x forwarded to the child on screen is typing, not a stop", () => {
+	assert.equal(listStopAction("sa-viewed", "sa-viewed", true), "forward", "the viewed live child receives x");
+	assert.equal(listStopAction("sa-viewed", "sa-viewed", false), "forward", "a finished viewer still receives typing");
+	assert.equal(listStopAction("sa-other", "sa-viewed", true), "stop", "another live row is an explicit stop");
+	assert.equal(listStopAction("sa-other", "sa-viewed", false), "ignore", "a finished other row has nothing to stop");
+	assert.equal(listStopAction(undefined, "sa-viewed", true), "ignore", "x on main is not a stop");
+});
+
+test("nested x targets are compared by owner and Task, not by Task id alone", () => {
+	const nested = "nested:sa-holder:sa-kid";
+	assert.equal(listStopAction(nested, nested, true), "forward", "the nested Task on screen receives x");
+	assert.equal(listStopAction("sa-holder", nested, true), "stop", "its holder is a different live row");
+	assert.equal(listStopAction(nested, "sa-holder", true), "stop", "a nested row while the holder is on screen is a different row");
 });
 
 test("entering navigation selects the viewed row, including main", () => {

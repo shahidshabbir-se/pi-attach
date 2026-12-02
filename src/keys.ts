@@ -7,6 +7,24 @@ export function isKeyRelease(data: string): boolean {
 	return /^\x1b\[[0-9;]*:3[\x1b]?[A-Za-z~]$/.test(data);
 }
 
+/** Up at the top row (main) leaves the list; any lower row moves the selection. */
+export function listUpAction(position: number): "blur" | "move" {
+	return position === 0 ? "blur" : "move";
+}
+
+/**
+ * What `x` in a focused Agent List means for the selected row.
+ *
+ * A row that is already on screen belongs to the child's editor, not to the
+ * list: typing `x` there must reach that editor instead of stopping the Task
+ * the user is looking at. Any other live row is an explicit stop.
+ */
+export function listStopAction(selectedKey: string | undefined, viewedKey: string | undefined, live: boolean): "stop" | "forward" | "ignore" {
+	if (!selectedKey) return "ignore";
+	if (selectedKey === viewedKey) return "forward";
+	return live ? "stop" : "ignore";
+}
+
 /** Selection follows a task across list changes; a removed task falls back to its nearest row. */
 export class ListSelection {
 	private id: string | undefined;

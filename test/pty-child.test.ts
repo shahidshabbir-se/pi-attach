@@ -77,7 +77,9 @@ interface SimOptions {
 	ready?: boolean;
 	sessionFile?: string;
 	stats?: Record<string, unknown>;
-	lastText?: string;
+	lastText?: string | (() => string);
+	/** Answer to `get_state`; tests can report a streaming or queued delivery. */
+	state?: Record<string, unknown> | (() => Record<string, unknown>);
 	pid?: number;
 	onPrompt?(child: SimChild): void;
 }
@@ -174,9 +176,16 @@ class SimChild {
 					},
 				);
 				return;
-			case "get_last_assistant_text":
-				this.respond(command.id, { text: this.options.lastText ?? "the answer" });
+			case "get_last_assistant_text": {
+				const lastText = typeof this.options.lastText === "function" ? this.options.lastText() : this.options.lastText;
+				this.respond(command.id, { text: lastText ?? "the answer" });
 				return;
+			}
+			case "get_state": {
+				const state = typeof this.options.state === "function" ? this.options.state() : this.options.state;
+				this.respond(command.id, state ?? { isStreaming: false, hasPendingMessages: false });
+				return;
+			}
 		}
 	}
 }
@@ -265,6 +274,22 @@ test("a resumed PTY child keeps its session and loads the control extension", ()
 	assert.equal(args.includes("--session-dir"), false);
 	assert.equal(args.includes("--append-system-prompt"), false);
 	assert.deepEqual(allValues(args, "--extension"), ["/ext/pty-control.ts", "/ext/session-guard.ts"]);
+});
+
+test("a resumed PTY child still receives its exact model and reasoning level", () => {
+	const request = {
+		...requestBase("/tmp/pty-resume-flags", { model: "provider/exact" }, { effort: "high" }),
+		resumeSessionFile: "/tmp/child.jsonl",
+	};
+	const args = ptyChildArgs(request, {
+		promptFile: "/p.md",
+		parentModel: "parent/model",
+		controlExtension: "/ext/pty-control.ts",
+		guardExtension: "/ext/session-guard.ts",
+	});
+	assert.equal(valueOf(args, "--model"), "provider/exact");
+	assert.equal(valueOf(args, "--thinking"), "high");
+	assert.equal(valueOf(args, "--session"), "/tmp/child.jsonl");
 });
 
 test("a resumed PTY session without a recorded prompt keeps the agent prompt", () => {
@@ -1157,4 +1182,130 @@ test("the node-pty adapter maps its lifecycle onto PtyProcess", () => {
 	assert.deepEqual(kills, ["SIGTERM"]);
 	assert.deepEqual(output, ["output"]);
 	assert.deepEqual(seen, [{ exitCode: 0, signal: 15 }]);
+});
+
+test("a nested delivery that starts after the grace period is not truncated", { timeout: 5000 }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-late-delivery-"));
+	const sessionDir = path.join(dir, "sessions");
+	const fake = new FakePty();
+	const events: ChildEvent[] = [];
+	const latest = { text: "STANDARDS_ONLY", streaming: false, pending: false };
+	let probes = 0;
+	let sim: SimChild | undefined;
+	let handle: PtyLaunchHandle | undefined;
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		nestedGraceMs: 60,
+		spawnPty: (_command, _args, options) => {
+			sim = new SimChild(options.env, {
+				lastText: () => latest.text,
+				state: () => {
+					probes += 1;
+					return { isStreaming: latest.streaming, hasPendingMessages: latest.pending };
+				},
+			});
+			void sim.connect();
+			return fake;
+		},
+	});
+
+	try {
+		handle = launcher.launch({ ...requestBase(dir, {}, {}, "sa-pty-late"), emit: (event) => events.push(event) });
+		await waitFor(() => (sim?.commands.some((entry) => entry.type === "prompt") ? true : undefined), "prompt");
+
+		// The nested Task is already done in the ledger, so the first turn's end
+		// takes the grace path rather than the hold path.
+		writeLedger(ledgerPath(sessionDir, "sa-pty-late"), {
+			taskId: "sa-pty-late",
+			depth: 1,
+			updatedAt: Date.now(),
+			tasks: [{ id: "sa-child", agent: "Explore", name: "Nested", state: "done" }],
+		});
+		sim!.event({ type: "agent_start" });
+		sim!.event({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "STANDARDS_ONLY" }] } });
+		sim!.event({ type: "agent_settled", aborted: false });
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		// The Delivery starts a follow-up run while the old grace timer would fire.
+		latest.streaming = true;
+		latest.text = "PARTIAL_CORRECTION_STILL_STREAMING";
+		sim!.event({ type: "agent_start" });
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		assert.equal(events.some((event) => event.kind === "settled" || event.kind === "failed"), false, "no settle while the follow-up streams");
+
+		latest.streaming = false;
+		latest.text = "FULL_FEEDBACK_SECOND_TURN";
+		sim!.event({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "FULL_FEEDBACK_SECOND_TURN" }] } });
+		sim!.event({ type: "agent_end" });
+		sim!.event({ type: "agent_settled", aborted: false });
+
+		const settled = await waitFor(() => events.find((event) => event.kind === "settled" || event.kind === "failed"), "settled after the follow-up");
+		assert.equal(settled.kind, "settled");
+		if (settled.kind === "settled") assert.equal(settled.answer, "FULL_FEEDBACK_SECOND_TURN");
+		assert.ok(probes > 0, "the launcher asked the child for control status");
+	} finally {
+		handle?.stop();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a queued nested delivery keeps the PTY Task open before its run starts", { timeout: 5000 }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-pending-delivery-"));
+	const sessionDir = path.join(dir, "sessions");
+	const fake = new FakePty();
+	const events: ChildEvent[] = [];
+	const latest = { text: "STANDARDS_ONLY", streaming: false, pending: true };
+	let sim: SimChild | undefined;
+	let handle: PtyLaunchHandle | undefined;
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		nestedGraceMs: 40,
+		spawnPty: (_command, _args, options) => {
+			sim = new SimChild(options.env, {
+				lastText: () => latest.text,
+				state: () => ({ isStreaming: latest.streaming, hasPendingMessages: latest.pending }),
+			});
+			void sim.connect();
+			return fake;
+		},
+	});
+
+	try {
+		handle = launcher.launch({ ...requestBase(dir, {}, {}, "sa-pty-pending"), emit: (event) => events.push(event) });
+		await waitFor(() => (sim?.commands.some((entry) => entry.type === "prompt") ? true : undefined), "prompt");
+
+		writeLedger(ledgerPath(sessionDir, "sa-pty-pending"), {
+			taskId: "sa-pty-pending",
+			depth: 1,
+			updatedAt: Date.now(),
+			tasks: [{ id: "sa-child", agent: "Explore", name: "Nested", state: "done" }],
+		});
+		sim!.event({ type: "agent_start" });
+		sim!.event({ type: "agent_settled", aborted: false });
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.equal(events.some((event) => event.kind === "settled" || event.kind === "failed"), false, "a pending delivery blocks settlement");
+
+		latest.pending = false;
+		latest.streaming = true;
+		latest.text = "PARTIAL_CORRECTION_STILL_STREAMING";
+		sim!.event({ type: "agent_start" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(events.some((event) => event.kind === "settled" || event.kind === "failed"), false, "the queued run is not truncated");
+
+		latest.streaming = false;
+		latest.text = "FULL_FEEDBACK_SECOND_TURN";
+		sim!.event({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "FULL_FEEDBACK_SECOND_TURN" }] } });
+		sim!.event({ type: "agent_end" });
+		sim!.event({ type: "agent_settled", aborted: false });
+		const settled = await waitFor(() => events.find((event) => event.kind === "settled" || event.kind === "failed"), "settled after the queued delivery");
+		assert.equal(settled.kind, "settled");
+		if (settled.kind === "settled") assert.equal(settled.answer, "FULL_FEEDBACK_SECOND_TURN");
+	} finally {
+		handle?.stop();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

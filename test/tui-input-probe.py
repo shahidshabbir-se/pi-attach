@@ -172,10 +172,11 @@ def case_attached_agents(directory):
         assert "Nested task" in up and PARENT_LIST_HINT not in up, up
         escaped = session.send(b"\x1b")
         assert "Closed the real Pi TUI" not in escaped, "Esc closed the viewer instead of the picker"
+        assert PARENT_LIST_HINT not in escaped, "Parent list focused behind the picker"
         after = session.send(b"\x1b[B")
-        assert PARENT_LIST_HINT not in after, "the Parent Agent List took focus after the child picker closed"
+        assert PARENT_LIST_HINT in after, "Down on the child editor did not focus the Parent list"
         assert session.proc.poll() is None
-        print("PASS attached child /agents: picker owns Up/Down/Esc, Parent list stays blurred")
+        print("PASS attached child /agents: picker owns Up/Down/Esc, then Down focuses Parent list")
     finally:
         session.close()
 

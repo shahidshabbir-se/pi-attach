@@ -15,10 +15,25 @@ import {
 	type PtyCommand,
 } from "../src/pty-protocol.ts";
 import { lastAssistantText, sessionStats, startPtyControl, toWireEvent } from "../src/pty-control.ts";
+import { serveNestedControl } from "../src/nested-control.ts";
 
 class FakeApi {
 	readonly handlers = new Map<string, Array<(event: unknown, ctx: unknown) => void>>();
 	readonly sent: Array<{ content: unknown; options?: Record<string, unknown> }> = [];
+	readonly events = (() => {
+		const handlers = new Map<string, Set<(value: unknown) => void>>();
+		return {
+			on(channel: string, handler: (value: unknown) => void) {
+				const set = handlers.get(channel) ?? new Set();
+				set.add(handler);
+				handlers.set(channel, set);
+				return () => set.delete(handler);
+			},
+			emit(channel: string, value: unknown) {
+				for (const handler of [...(handlers.get(channel) ?? [])]) handler(value);
+			},
+		};
+	})();
 
 	on(event: string, handler: (event: unknown, ctx: unknown) => void): () => void {
 		const list = this.handlers.get(event) ?? [];
@@ -42,7 +57,7 @@ class FakeApi {
 	}
 }
 
-function context(options: { idle?: () => boolean; entries?: unknown[]; sessionFile?: string; sessionId?: string } = {}) {
+function context(options: { idle?: () => boolean; pending?: () => boolean; entries?: unknown[]; sessionFile?: string; sessionId?: string } = {}) {
 	const state = {
 		aborted: 0,
 		shutdown: 0,
@@ -52,6 +67,7 @@ function context(options: { idle?: () => boolean; entries?: unknown[]; sessionFi
 		cwd: "/work",
 		model: { provider: "test", id: "model" },
 		isIdle: options.idle ?? (() => true),
+		hasPendingMessages: options.pending ?? (() => false),
 		abort() {
 			state.aborted += 1;
 		},
@@ -127,7 +143,7 @@ async function waitFor<T>(read: () => T | undefined, label: string, timeoutMs = 
 }
 
 function command(type: PtyCommand["type"], extra: Record<string, unknown> = {}): string {
-	const ids: Record<string, string> = { prompt: "p", steer: "s", follow_up: "f", abort: "a", get_session_stats: "st", get_last_assistant_text: "lt", shutdown: "sd", ping: "pi" };
+	const ids: Record<string, string> = { prompt: "p", steer: "s", follow_up: "f", abort: "a", get_session_stats: "st", get_last_assistant_text: "lt", get_state: "gs", shutdown: "sd", ping: "pi", nested_attach: "na", nested_detach: "nd", nested_stop: "ns", nested_resume: "nr", embedded_list: "el" };
 	return encodeControlMessage({ type, id: ids[type] ?? "id", ...extra } as PtyCommand);
 }
 
@@ -152,7 +168,9 @@ test("the child bridge handshakes, reports readiness, runs commands and mirrors 
 	const api = new FakeApi();
 	const { ctx, state } = context({ entries: entries() });
 	let idle = true;
+	let pending = false;
 	ctx.isIdle = () => idle;
+	ctx.hasPendingMessages = () => pending;
 	const bridge = startPtyControl(api as unknown as ExtensionAPI, { socketPath, token: "secret", connectAttempts: 1 });
 
 	try {
@@ -218,6 +236,25 @@ test("the child bridge handshakes, reports readiness, runs commands and mirrors 
 		);
 		assert.deepEqual((text as { data: unknown }).data, { text: "Hello there" });
 
+		peer!.write(command("get_state"));
+		const stateResponse = await waitFor(
+			() => received.find((message) => message.type === "response" && (message as { id: string }).id === "gs"),
+			"state response",
+		);
+		assert.deepEqual((stateResponse as { data: unknown }).data, { isStreaming: true, hasPendingMessages: false });
+		pending = true;
+		peer!.write(command("get_state"));
+		await waitFor(
+			() =>
+				received.filter((message) => message.type === "response" && (message as { id: string }).id === "gs").length > 1
+					? true
+					: undefined,
+			"second state response",
+		);
+		const pendingState = received.filter((message) => message.type === "response" && (message as { id: string }).id === "gs").at(-1);
+		assert.deepEqual((pendingState as { data: unknown }).data, { isStreaming: true, hasPendingMessages: true });
+		pending = false;
+
 		// A guardrail dialog in the child must be visible to the Parent as a wait,
 		// not as a silently stuck run.
 		api.emit("ui_prompt_start", { reason: "ui_prompt", kind: "confirm", title: "Allow bash?" }, ctx);
@@ -242,6 +279,82 @@ test("the child bridge handshakes, reports readiness, runs commands and mirrors 
 		peer!.write(command("shutdown"));
 		await waitFor(() => (state.shutdown > 0 ? true : undefined), "shutdown call");
 	} finally {
+		bridge.close("test over");
+		peer?.destroy();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("nested commands reach the child's own UI and answer the Parent", { timeout: 10_000 }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pty-control-nested-"));
+	const socketPath = path.join(dir, "control.sock");
+	const received: ChildToParentMessage[] = [];
+	let peer: net.Socket | undefined;
+	const server = net.createServer((socket) => {
+		peer = socket;
+		const decoder = createControlDecoder((message) => {
+			if (isChildToParentMessage(message)) received.push(message);
+		});
+		socket.on("data", (chunk) => decoder.push(chunk));
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, resolve);
+	});
+
+	const api = new FakeApi();
+	const calls: string[] = [];
+	const unsubscribe = serveNestedControl(api as unknown as ExtensionAPI, {
+		async attach(taskId) {
+			calls.push(`attach:${taskId}`);
+			return { ok: true };
+		},
+		async detach() {
+			calls.push("detach");
+			return { ok: true };
+		},
+		async stop(taskId) {
+			calls.push(`stop:${taskId}`);
+			return { ok: true };
+		},
+		async resume(taskId, message) {
+			calls.push(`resume:${taskId}:${message}`);
+			return { ok: true, data: { taskId, sessionFile: "/sessions/child/sa-kid.jsonl" } };
+		},
+		setEmbeddedListVisible(visible) {
+			calls.push(`list:${visible}`);
+		},
+	});
+	const bridge = startPtyControl(api as unknown as ExtensionAPI, { socketPath, token: "secret", connectAttempts: 1 });
+	try {
+		await waitFor(() => received.find((message) => message.type === "hello"), "hello");
+		api.emit("session_start", {}, context().ctx);
+		await waitFor(() => received.find((message) => message.type === "ready"), "ready");
+
+		peer!.write(command("embedded_list", { visible: false }));
+		peer!.write(command("nested_attach", { taskId: "sa-kid" }));
+		peer!.write(command("nested_stop", { taskId: "sa-kid" }));
+		peer!.write(command("nested_resume", { taskId: "sa-kid", message: "check the ADRs" }));
+		peer!.write(command("nested_detach"));
+
+		const responses = await waitFor(() => {
+			const found = received.filter((message) => message.type === "response");
+			return found.length >= 5 ? found : undefined;
+		}, "nested responses");
+		assert.deepEqual(
+			responses.map((message) => (message as { id: string; success: boolean }).id),
+			["el", "na", "ns", "nr", "nd"],
+		);
+		assert.ok(responses.every((message) => (message as { success: boolean }).success));
+		assert.deepEqual(
+			(responses.find((message) => (message as { id: string }).id === "nr") as { data?: unknown } | undefined)?.data,
+			{ taskId: "sa-kid", sessionFile: "/sessions/child/sa-kid.jsonl" },
+			"the resumed session is reported back to the Parent",
+		);
+		assert.deepEqual(calls, ["list:false", "attach:sa-kid", "stop:sa-kid", "resume:sa-kid:check the ADRs", "detach"]);
+	} finally {
+		unsubscribe();
 		bridge.close("test over");
 		peer?.destroy();
 		await new Promise<void>((resolve) => server.close(() => resolve()));

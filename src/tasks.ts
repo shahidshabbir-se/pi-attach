@@ -1,4 +1,6 @@
-import type { AgentDefinition, LaunchLimits } from "./agents.ts";
+import type { AgentDefinition, LaunchLimits, ThinkingLevel } from "./agents.ts";
+import { isThinkingLevel } from "./agents.ts";
+import type { ModelResolution } from "./config.ts";
 import { inheritEnvironment, type TaskEnvironment } from "./environment.ts";
 import { capForModel } from "./limits.ts";
 import { formatActivity } from "./render.ts";
@@ -54,8 +56,10 @@ export interface Task {
 	resumeFrom?: string;
 	/** The model this Task runs on, for display. */
 	model?: string;
-	/** Model role the Parent asked for, kept until the Task is launched. */
+	/** Model role or exact provider/model-id the Parent asked for, kept until the Task is launched. */
 	requestedModel?: string;
+	/** Per-Task reasoning level, which overrides the agent's effort on every launch and resume. */
+	reasoning?: ThinkingLevel;
 	/** Run this Task in its own git worktree, overriding the agent's own choice. */
 	isolate?: boolean;
 	/** The bounds this Task launched with, so the registry can enforce the turn cap. */
@@ -155,8 +159,8 @@ export interface TaskRegistryOptions {
 	launcher: ChildLauncher;
 	/** How a message to a running Subagent is delivered. */
 	messageMode?: "steer" | "queue";
-	/** Model resolution, so a Task records and runs on its intended model. */
-	resolveModel?(agent: AgentDefinition, requested?: string): string | undefined;
+	/** Model resolution, so a Task records and runs on its intended model and reasoning. */
+	resolveModel?(agent: AgentDefinition, requested?: string, reasoning?: ThinkingLevel): ModelResolution;
 	/** Stop a Task that spends more than this many tokens. */
 	maxTokensPerTask?: number;
 	/** Validate and merge an agent's limits. An error fails the Task before launch. */
@@ -265,12 +269,18 @@ export class TaskRegistry {
 	}
 
 	/** Admit a Task. Starts it when a slot is free, otherwise queues it. */
-	start(agentName: string, prompt: string, name?: string, requestedModel?: string, isolate?: boolean): StartResult {
+	start(agentName: string, prompt: string, name?: string, requestedModel?: string, isolate?: boolean, reasoning?: ThinkingLevel): StartResult {
 		const agent = this.options.resolveAgent(agentName);
 		if (!agent) {
 			return { ok: false, error: `Unknown agent "${agentName}". Check the configured agent definitions.` };
 		}
 		if (!prompt.trim()) return { ok: false, error: "The prompt is empty." };
+		if (requestedModel !== undefined && !requestedModel.trim()) {
+			return { ok: false, error: "The model request is empty. Use a declared role or an exact provider/model-id." };
+		}
+		if (reasoning !== undefined && !isThinkingLevel(reasoning)) {
+			return { ok: false, error: `Unknown reasoning level "${reasoning}".` };
+		}
 
 		const id = (this.options.newId ?? defaultId)();
 		const task: Task = {
@@ -282,6 +292,8 @@ export class TaskRegistry {
 			state: "queued",
 			createdAt: this.now(),
 			isolate,
+			reasoning,
+			requestedModel: requestedModel?.trim(),
 			transcript: [{ kind: "prompt", text: prompt }],
 		};
 		this.tasks.set(id, task);
@@ -438,6 +450,16 @@ export class TaskRegistry {
 			return;
 		}
 
+		// A per-Task reasoning level persists on the Task, so a resume applies the
+		// same effort even when config or the agent file says something else.
+		const requestedModel = task.requestedModel ?? (task.resumeFrom ? task.model : undefined);
+		const resolution = this.options.resolveModel?.(agent, requestedModel, task.reasoning) ?? { source: "inherit" };
+		if (resolution.error) {
+			task.error = resolution.error;
+			this.settle(task, "failed");
+			return;
+		}
+
 		let environment: TaskEnvironment;
 		try {
 			environment = this.options.createEnvironment?.(snapshot(task), agent) ?? inheritEnvironment(this.options.cwd);
@@ -447,14 +469,15 @@ export class TaskRegistry {
 			return;
 		}
 
-		task.limits = resolved.limits;
+		const limits = task.reasoning ? { ...resolved.limits, effort: task.reasoning } : resolved.limits;
+		task.limits = limits;
 		task.environmentKind = environment.kind;
 		task.worktreeBranch = environment.branch;
 		this.environments.set(task.id, environment);
 
 		task.state = "running";
 		task.startedAt = this.now();
-		task.model = this.options.resolveModel?.(agent, task.requestedModel);
+		task.model = resolution.model;
 		this.options.onUpdate?.(task);
 
 		try {
@@ -464,7 +487,7 @@ export class TaskRegistry {
 				sessionDir: this.options.sessionDir,
 				parentCwd: this.options.cwd,
 				environment,
-				limits: resolved.limits,
+				limits,
 				resumeSessionFile: task.resumeFrom,
 				model: task.model,
 				sessionFileDir: this.options.sessionFileDir,

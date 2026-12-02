@@ -22,7 +22,7 @@ pi-attach treats a Subagent as a **Pi session you can walk into**. Each interact
 - **Choose an agent.** Type `@` for bundled and user-defined agents. The parent writes the delegated prompt from your request.
 - **Control the environment.** Opt into worktrees, select model roles and set per-agent limits, skills and MCP connections.
 
-The Agent List has focus when a child opens. `Esc` first leaves the list; with a running child focused, `Esc` stops it. `Ctrl-]` returns to main without stopping it. If the inline mirror is unavailable, pi-attach uses a full-screen handoff; if PTY support is unavailable, it falls back to the RPC transcript view.
+The Agent List has focus when a child opens. `Esc` first leaves the list; with a running child focused, `Esc` stops it. `↓` on the child's empty editor returns to the list on `main`, and `↑` on `main` goes back to the child's input. `x` stops another selected live Task, but on the row already on screen it is typed into that child instead. `Ctrl-]` returns to main without stopping it. If the inline mirror is unavailable, pi-attach uses a full-screen handoff; if PTY support is unavailable, it falls back to the RPC transcript view.
 
 Writing agents can also work in **isolated git worktrees**, each on its own branch. The delivery reports the changes and a merge command, so you can review and integrate the work when you're ready. Worktrees isolate the working directory, not absolute-path writes; they are not a sandbox.
 
@@ -37,7 +37,7 @@ No tmux or extra panes. PTY support and mouse behavior depend on your terminal a
 | Sessions   | child sessions are real Pi sessions in the Parent's session directory, nested under it in `/resume`; open via the Agent List to keep the agent's launch limits |
 | Rendering  | the child's own Pi screen inline (full-screen fallback), or Pi's components reconstructed from RPC events                                      |
 | Worktrees  | Isolated checkout and branch per writing Task; delivery includes changes and a merge command                                                   |
-| Limits     | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent                                                           |
+| Limits     | `maxTurns`, `effort`, `skills`, `mcpServers`, `hooks`, `memory`, `context` per agent; `reasoning` per Task                                              |
 
 ## Tools
 
@@ -109,18 +109,22 @@ context: none
 
 A child that delegated is held open until its follow-up turn carries the nested result, so the answer that comes back is the child's real answer, not its first "delegated" line.
 
+Nested rows are selectable under the PTY transport. The Parent does not own the nested PTY, so it asks the child that does to open the row; the nested Task then fills the same composed screen, with the Parent's list still below. The child's own Agent List is hidden while it is composed, so the tree appears once. `x` on a nested row stops that nested Task through its owner, not the owning child; `Esc` from a focused nested screen does the same. The full-screen handoff keeps the child's own list, because the Parent list is not visible there. With RPC the nested rows stay informative.
+
+A **finished** nested Task stays in the list while the child that spawned it is still running, and `Enter` on it asks for a fresh instruction. The instruction is sent to that child, not to the root: it continues the nested Task's own session with the same model, reasoning level, depth and worktree, and its answer arrives in the child's session. The owner refuses a nested Task that is still running, has no saved session, is open in a real Pi TUI viewer, or whose previous process has not exited, so a session never has two writers. Once the child finishes, its nested rows are gone and those sessions are reachable only through Pi's own `/resume`. See [ADR 0016](docs/adr/0016-nested-resume-goes-through-its-owner.md).
+
 ## Models
 
 Model choice is layered, Claude-style:
 
 1. `forceModel` — one model for every Subagent
-2. the role the parent passes to `task`
+2. the model the parent passes to `task` — a declared role or an exact `provider/model-id`
 3. `agentModels[<agent>]`
 4. `model:` in the agent file
 5. `agentModels["*"]`
 6. otherwise inherit the parent's model
 
-`inherit` is a keyword at any layer and stops the search. A role the parent invents is ignored with a warning; a bad model from your config fails the Task **before** launch, naming the layer.
+`inherit` is a keyword at any layer and stops the search. `task.model` is strict: an unknown role, a bare id, a malformed id, or an unavailable model fails the Task **before** launch instead of falling back to the next layer. Role requests keep `forceModel`'s historical precedence, but an explicit exact `provider/model-id` that conflicts with `forceModel` is an error, so a specific choice is never silently replaced. Models from your config or an agent file are validated the same way, naming the layer.
 
 ```json
 {
@@ -166,7 +170,7 @@ For example, create `~/.pi/agent/pi-attach.json`:
 }
 ```
 
-Replace the example model IDs with models available in Pi. All keys are optional; omitted settings use the defaults below. Effort is configured per agent, not per model role.
+Replace the example model IDs with models available in Pi. All keys are optional; omitted settings use the defaults below. Effort is normally configured per agent; `task` can override it per Task with `reasoning` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). The level is validated against the selected model before the child starts, so Pi never silently clamps it; if the Task would inherit the Parent's model, that model is recorded so the resume uses the same one.
 
 | Key                       | Default                               | Meaning                                                                                    |
 | ------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -178,7 +182,7 @@ Replace the example model IDs with models available in Pi. All keys are optional
 | `glyphs`                  | `◌ ✓ ✗ ■`                             | Per-state glyphs, for icon fonts                                                           |
 | `models`                  | `{}`                                  | Named model roles                                                                          |
 | `agentModels`             | `{}`                                  | Role or model per agent; `"*"` is the default                                              |
-| `forceModel`              | unset                                 | Role or id forced onto every Subagent                                                      |
+| `forceModel`              | unset                                 | Role or id forced onto every Subagent; role requests are forced, a conflicting per-Task exact model is rejected |
 | `budget.maxTokensPerTask` | unset                                 | Stop a Task that spends more than this                                                     |
 | `agentLimits`             | `{}`                                  | Per-agent limits that beat the agent file; `"*"` is the default                            |
 | `worktree.enabled`        | `true`                                | Kill switch for worktree isolation                                                         |
@@ -195,7 +199,10 @@ screen in the same full conversation area the main agent uses, with the Agent
 List still below it. The list keeps focus, `↑`/`↓` move its selection, and
 `Ctrl-]` returns while the child keeps running. `Esc` blurs the list first; a
 second `Esc` on the focused live child stops it, unless the child is showing a
-dialog or `esc to interrupt`. If the mirror cannot expose a screen, the same child is shown
+dialog or `esc to interrupt`. `↓` on the child's empty editor returns to the
+list on `main`, `↑` on `main` goes back to the child's input, and `x` on the
+row already on screen is typed into that child rather than stopping it. If the
+mirror cannot expose a screen, the same child is shown
 through a full-screen handoff. If the packages are missing, or Pi is not in its
 interactive TUI, Tasks run over RPC instead, with the child's events
 reconstructed as a Pi transcript. `transport: "rpc"` forces that fallback and
@@ -214,10 +221,10 @@ rather than opening a second writer on the same session file.
 
 | Key                    | Where             | Effect                                                                                             |
 | ---------------------- | ----------------- | -------------------------------------------------------------------------------------------------- |
-| `↓` on an empty editor | Agent List        | Focus the list                                                                                     |
-| `↑` `↓`                | Agent List        | Move the selection                                                                                 |
+| `↓` on an empty editor | Agent List        | Focus the list (`main` from a child editor)                                                        |
+| `↑` `↓`                | Agent List        | Move the selection; `↑` on `main` leaves the list for the editor                                   |
 | `Enter`                | Agent List        | View the selected Task, or `main` to return                                                        |
-| `x`                    | Agent List        | Stop the selected Task                                                                             |
+| `x`                    | Agent List        | Stop another selected live Task; on the row already on screen, type `x` into that child instead    |
 | `Esc`                  | Agent List        | Leave the list; a live child keeps running                                                         |
 | `Enter`                | Subagent view     | Steer, queue, or resume with the text                                                              |
 | `↑` `↓`                | Inline child view | Move the Agent List selection; `Enter` switches, `Esc` blurs the list                              |

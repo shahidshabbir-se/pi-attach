@@ -108,8 +108,34 @@ export interface ModelResolution {
 	source: ModelSource;
 	/** The role as written (e.g. "fast"), for display. */
 	role?: string;
-	/** Set when a requested role is unknown and was ignored. */
-	warning?: string;
+	/** True when the request was an exact provider/model-id rather than a declared role. */
+	exact?: boolean;
+	/** Set when the request cannot be honoured. Callers must fail instead of falling back. */
+	error?: string;
+}
+
+/** The declared model roles, for an error that tells the caller what would have worked. */
+function roleHint(config: Pick<SubagentsConfig, "models">): string {
+	const roles = Object.keys(config.models);
+	return roles.length > 0 ? `a declared role (${roles.join(", ")})` : "a declared role (none are configured)";
+}
+
+/**
+ * A per-Task model must be a declared role or an exact `provider/model-id`.
+ * Bare model ids are deliberately rejected here: Pi's own `--model` falls back
+ * to fuzzy matching when the exact id is not found, which is the silent
+ * substitution this request is meant to avoid.
+ */
+function exactRequestProblem(value: string, config: Pick<SubagentsConfig, "models">): string | undefined {
+	if (!value) return `The task model is empty. Use ${roleHint(config)} or an exact provider/model-id.`;
+	if (/\s/.test(value)) {
+		return `Malformed model "${value}": a provider/model-id cannot contain whitespace. Use ${roleHint(config)} or an exact provider/model-id.`;
+	}
+	const slash = value.indexOf("/");
+	if (slash <= 0 || slash === value.length - 1) {
+		return `Unknown model "${value}". Use ${roleHint(config)} or an exact provider/model-id (provider/model).`;
+	}
+	return undefined;
 }
 
 /**
@@ -119,6 +145,10 @@ export interface ModelResolution {
  * Order, matching Claude Code's layering: the Parent's per-Task request, an
  * explicit config entry for this agent, the agent file, the `*` default, then
  * inheritance. `inherit` at any layer stops the search.
+ *
+ * Unlike earlier releases, an unrecognised per-Task request is an error, not a
+ * warning with a fallback, and a per-Task request that `forceModel` would
+ * override is an error instead of being silently replaced.
  */
 export function resolveModel(
 	agentName: string,
@@ -129,16 +159,47 @@ export function resolveModel(
 	const layer = (value: string, source: ModelSource): ModelResolution =>
 		value === "inherit" ? { source: "inherit", role: "inherit" } : { model: config.models[value] ?? value, source, role: value };
 
-	if (config.forceModel) return layer(config.forceModel, "forced");
+	const forced = config.forceModel ? layer(config.forceModel, "forced") : undefined;
 
-	if (requested) {
-		if (requested === "inherit") return { source: "inherit", role: "inherit" };
-		if (config.models[requested]) return { model: config.models[requested], source: "request", role: requested };
-		return {
-			source: "inherit",
-			warning: `Unknown model role "${requested}"; ignoring it and falling back to the configured model.`,
-		};
+	if (requested !== undefined) {
+		const written = requested.trim();
+		let requestedResolution: ModelResolution;
+		if (written === "inherit") {
+			requestedResolution = { source: "inherit", role: "inherit" };
+		} else if (config.models[written]) {
+			requestedResolution = layer(written, "request");
+		} else {
+			const problem = exactRequestProblem(written, config);
+			requestedResolution = problem
+				? { source: "request", role: written, exact: true, error: problem }
+				: { model: written, source: "request", exact: true };
+		}
+
+		if (requestedResolution.error) return requestedResolution;
+
+		if (forced) {
+			// Roles keep their historical behavior: forceModel is a deliberate
+			// "one model for everyone" switch. An exact id is different: it names
+			// a specific model, so a conflict is an error, never a replacement.
+			if (!requestedResolution.exact) return forced;
+			const sameModel = forced.source === "inherit"
+				? false
+				: requestedResolution.source !== "inherit" && requestedResolution.model === forced.model;
+			if (!sameModel) {
+				const forcedText = forced.source === "inherit" ? "inherit" : `"${forced.model}"`;
+				return {
+					source: "request",
+					role: requestedResolution.role,
+					exact: true,
+					error: `Cannot use model "${written}": forceModel is ${forcedText} and would override it. Remove forceModel or request the forced model explicitly.`,
+				};
+			}
+			return { ...forced, role: requestedResolution.role, exact: true };
+		}
+		return requestedResolution;
 	}
+
+	if (forced) return forced;
 
 	const mapped = config.agentModels[agentName];
 	if (mapped) return layer(mapped, "agent-mapping");

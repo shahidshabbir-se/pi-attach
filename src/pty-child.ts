@@ -21,9 +21,11 @@ import {
 	type ControlReady,
 	type ControlResponse,
 	type ParentToChildMessage,
+	type PtyCommandInput,
 	type PtySessionEvent,
 } from "./pty-protocol.ts";
 import { formatToolCall } from "./render.ts";
+import { NestedSettleGate } from "./nested-settle.ts";
 import { piInvocation } from "./rpc-child.ts";
 import { discardEmptySession, discardUnusedSession, isParentSessionFile, prepareChildSession, sessionOwnershipIssue } from "./session-tree.ts";
 import {
@@ -123,6 +125,13 @@ export interface PtyLauncherOptions {
 	promptStartTimeoutMs?: number;
 	/** How long an unauthenticated connection may wait for its hello. */
 	handshakeTimeoutMs?: number;
+	/**
+	 * Grace before a turn boundary with no live nested Tasks is trusted, plus
+	 * the watchdog interval and cap for a held nested delivery.
+	 */
+	nestedGraceMs?: number;
+	nestedHoldIntervalMs?: number;
+	nestedHoldLimitMs?: number;
 	/** Concurrent unauthenticated connections kept before the oldest is dropped. */
 	maxPendingConnections?: number;
 	/** Live terminal bytes, for a future attach view. */
@@ -147,6 +156,8 @@ export interface PtyLaunchHandle extends LaunchHandle {
 	resize(cols: number, rows: number): void;
 	onData(listener: (data: string) => void): () => void;
 	onExit(listener: (event: PtyExitEvent) => void): () => void;
+	/** Send a control command to the child and wait for its reply. */
+	control(command: PtyCommandInput): Promise<ControlResponse>;
 }
 
 export function createPtyLauncher(options: PtyLauncherOptions = {}): ChildLauncher {
@@ -283,9 +294,10 @@ class PtyChildRun {
 	private assistantText = "";
 	private assistantError: string | undefined;
 	private lastUsage: Usage | undefined;
-	private heldForNested = false;
-	private holdTimer: NodeJS.Timeout | undefined;
-	private holdSince = 0;
+	/** Incremented on every agent_start; identifies which run settled. */
+	private runGeneration = 0;
+	private runActive = false;
+	private readonly nestedSettle: NestedSettleGate;
 
 	private terminalTail = "";
 	private exitEvent: PtyExitEvent | undefined;
@@ -301,6 +313,29 @@ class PtyChildRun {
 		});
 		// A failed launch rejects this promise even when nobody is steering yet.
 		void this.readyPromise.catch(() => undefined);
+		this.nestedSettle = new NestedSettleGate(
+			{
+				liveNestedTasks: () =>
+					(readLedger(ledgerPath(this.request.sessionDir, this.request.task.id))?.tasks ?? []).filter(
+						(nested) => nested.state === "running" || nested.state === "queued",
+					).length,
+				closed: () => this.stopped || this.settled,
+				generation: () => this.runGeneration,
+				running: () => this.runActive,
+				status: async () => {
+					const state = await this.sendCommand({ type: "get_state" }, 1000).catch(() => undefined);
+					if (!state?.data) return undefined;
+					return { running: state.data.isStreaming === true, pending: state.data.hasPendingMessages === true };
+				},
+				settle: (aborted) => this.settle(aborted),
+				emitActivity: (text) => this.emit({ kind: "activity", text }),
+			},
+			{
+				graceMs: options.nestedGraceMs,
+				holdIntervalMs: options.nestedHoldIntervalMs,
+				holdLimitMs: options.nestedHoldLimitMs,
+			},
+		);
 	}
 
 	start(): PtyLaunchHandle {
@@ -315,6 +350,7 @@ class PtyChildRun {
 			resize: (cols, rows) => run.resize(cols, rows),
 			onData: (listener) => run.onData(listener),
 			onExit: (listener) => run.onExit(listener),
+			control: (command) => run.control(command),
 		};
 		try {
 			run.options.onLaunch?.(run.request.task.id, handle);
@@ -331,6 +367,13 @@ class PtyChildRun {
 		await this.whenReady();
 		const response = await this.sendCommand({ type: mode === "queue" ? "follow_up" : "steer", message });
 		if (!response.success) throw new Error(response.error ?? "The Subagent rejected the message.");
+	}
+
+	/** Nested routing needs the same ready gate as steering; a reply may be async. */
+	async control(command: PtyCommandInput): Promise<ControlResponse> {
+		if (this.stopped || this.settled) throw new Error("The Subagent has stopped.");
+		await this.whenReady();
+		return this.sendCommand(command);
 	}
 
 	/** A message can arrive while the child is still opening its session. */
@@ -376,6 +419,7 @@ class PtyChildRun {
 	stop(): void {
 		if (this.stopped || this.settled) return;
 		this.stopped = true;
+		this.nestedSettle.dispose();
 		this.rejectReady(new Error("The Subagent has stopped."));
 		this.clearTimers();
 
@@ -890,12 +934,16 @@ class PtyChildRun {
 
 	private handleEvent(event: PtySessionEvent): void {
 		if (this.stopped || this.settled) return;
-		switch (event.type) {
+			switch (event.type) {
 			case "agent_start":
 				this.markAgentStarted();
+				this.runGeneration += 1;
+				this.runActive = true;
+				this.nestedSettle.runStarted();
 				return;
 			case "agent_end":
 				this.markAgentStarted();
+				this.runActive = false;
 				return;
 			case "message_start": {
 				this.markAgentStarted();
@@ -958,7 +1006,8 @@ class PtyChildRun {
 				return;
 			}
 			case "agent_settled":
-				void this.settleOrWaitForNested(event.aborted === true);
+				this.runActive = false;
+				this.nestedSettle.agentSettled(event.aborted === true);
 				return;
 			case "ui_prompt_start":
 				this.uiPromptActive = true;
@@ -979,82 +1028,55 @@ class PtyChildRun {
 	}
 
 	/**
-	 * A child that delegated is not finished when its first turn ends: its
-	 * nested Tasks deliver into its own session, which starts another turn, and
-	 * only that turn carries the child's real answer. This mirrors the RPC
-	 * launcher, reading the same ledger.
+	 * Emit the Delivery only while the child still agrees that the run it
+	 * belongs to has ended and nothing else is queued. Returns false when a
+	 * follow-up started in the meantime, so the gate keeps watching.
 	 */
-	private async settleOrWaitForNested(aborted: boolean): Promise<void> {
-		const ledgerFile = ledgerPath(this.request.sessionDir, this.request.task.id);
-		const liveTasks = () => (readLedger(ledgerFile)?.tasks ?? []).filter((nested) => nested.state === "running" || nested.state === "queued");
-
-		const finish = () => {
-			if (this.holdTimer) clearInterval(this.holdTimer);
-			this.holdTimer = undefined;
-			void this.settle(aborted);
-		};
-
-		const waiting = liveTasks();
-		if (waiting.length === 0) {
-			if (this.heldForNested) {
-				finish();
-				return;
-			}
-			setTimeout(() => {
-				if (!this.stopped && !this.settled && !this.settling && liveTasks().length === 0) finish();
-			}, 600);
-			return;
-		}
-
-		this.heldForNested = true;
-		this.holdSince ||= Date.now();
-		this.emit({ kind: "activity", text: `waiting for ${waiting.length} nested task${waiting.length === 1 ? "" : "s"}` });
-		if (Date.now() - this.holdSince > 10 * 60_000) {
-			finish();
-			return;
-		}
-		this.holdTimer ??= setInterval(() => {
-			if (this.stopped || this.settled || this.settling) {
-				if (this.holdTimer) clearInterval(this.holdTimer);
-				this.holdTimer = undefined;
-				return;
-			}
-			const still = liveTasks();
-			if (still.length > 0) {
-				this.emit({ kind: "activity", text: `waiting for ${still.length} nested task${still.length === 1 ? "" : "s"}` });
-			}
-			if (Date.now() - this.holdSince > 10 * 60_000) finish();
-		}, 1000);
-	}
-
-	private async settle(aborted: boolean): Promise<void> {
-		if (this.settling || this.stopped || this.settled) return;
+	private async settle(aborted: boolean): Promise<boolean> {
+		if (this.settling || this.stopped || this.settled) return false;
 		this.settling = true;
+		const generation = this.runGeneration;
 
 		let text = this.assistantText;
 		let usage = this.lastUsage;
+		let busy = false;
 		try {
-			const [textResponse, statsResponse] = await Promise.all([
+			const [textResult, statsResult, stateResult] = await Promise.allSettled([
 				this.sendCommand({ type: "get_last_assistant_text" }),
 				this.sendCommand({ type: "get_session_stats" }),
+				this.sendCommand({ type: "get_state" }, 1000),
 			]);
-			if (typeof textResponse.data?.text === "string") text = textResponse.data.text;
-			usage = usageFromStats(statsResponse.data) ?? usage;
+			if (textResult.status === "fulfilled" && typeof textResult.value.data?.text === "string") text = textResult.value.data.text;
+			if (statsResult.status === "fulfilled") usage = usageFromStats(statsResult.value.data) ?? usage;
+			if (stateResult.status === "fulfilled") {
+				busy = stateResult.value.data?.isStreaming === true || stateResult.value.data?.hasPendingMessages === true;
+			}
 		} catch {
 			// The child may exit while its final stats are in flight. The tracked
 			// text and usage from the event stream are the fallback.
 		}
+		// Give an agent_start that is already on the control channel one turn of
+		// the event loop before committing.
+		await new Promise((resolve) => setTimeout(resolve, 0));
 		this.settling = false;
+
+		if (!this.settled && !this.stopped && (busy || this.runActive || this.runGeneration !== generation)) {
+			// A follow-up delivery is running or queued. Its own turn is the answer;
+			// emitting this turn's text would truncate it.
+			return false;
+		}
+		if (this.settled || this.stopped) return false;
 
 		if (this.assistantError) {
 			this.complete({ kind: "failed", error: this.assistantError, partial: text });
-			return;
+			return true;
 		}
 		if (aborted && !text.trim()) {
 			this.complete({ kind: "failed", error: "The subagent run was aborted before it produced an answer." });
-			return;
+			return true;
 		}
 		this.complete({ kind: "settled", answer: text, usage });
+		return true;
 	}
 
 	private async refreshUsage(): Promise<void> {
@@ -1133,6 +1155,7 @@ class PtyChildRun {
 	private complete(event: ChildEvent): void {
 		if (this.settled || this.stopped) return;
 		this.settled = true;
+		this.nestedSettle.dispose();
 		this.rejectReady(new Error(event.kind === "failed" ? event.error : "The Task finished."));
 		this.clearTimers();
 		this.rejectPending(new Error("The Task finished."));
@@ -1229,8 +1252,6 @@ class PtyChildRun {
 		this.clearReconnectTimer();
 		if (this.promptStartTimer) clearTimeout(this.promptStartTimer);
 		this.promptStartTimer = undefined;
-		if (this.holdTimer) clearInterval(this.holdTimer);
-		this.holdTimer = undefined;
 	}
 
 	private rejectPending(error: Error): void {

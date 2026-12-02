@@ -44,7 +44,8 @@ export function taskPromptGuidelines(agents: readonly AgentDefinition[]): string
 		"Do not poll or re-delegate a task that is still running: wait for its follow-up message.",
 		"Issue several task calls when the work is independent; they run concurrently.",
 		'Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as "Inspect ADR files"; it labels the Task in the interface.',
-		'task\'s optional model argument takes a declared role such as "fast" or "deep"; omit it unless the Task genuinely needs a different model from the agent\'s configured one.',
+		'task\'s optional model argument takes a declared role such as "fast" or an exact provider/model-id such as "provider/model"; it never falls back to another model. Omit it unless the Task genuinely needs a different model from the agent\'s configured one.',
+		'task\'s optional reasoning argument sets this Task\'s thinking level (off, minimal, low, medium, high, xhigh, max); an unsupported level fails instead of being clamped. Omit it to use the agent\'s configured effort.',
 		"Pass isolate: true only when a Task writes files that must not land in the Parent's working tree; the Delivery then names the branch and how to merge it.",
 		AGENT_MENTION_GUIDELINE,
 	];

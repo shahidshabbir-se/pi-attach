@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentDefinition } from "../src/agents.ts";
+import type { ModelResolution } from "../src/config.ts";
 import {
 	TaskRegistry,
 	deliveryText,
@@ -39,6 +40,7 @@ function harness(
 		concurrency?: number;
 		agents?: AgentDefinition[];
 		model?: string;
+		resolveModel?: (agent: AgentDefinition, requested?: string, reasoning?: Task["reasoning"]) => ModelResolution;
 		maxTokens?: number;
 		limits?: LaunchLimits;
 		limitsError?: string;
@@ -108,6 +110,9 @@ function harness(
 	};
 
 	const known = options.agents ?? [explore];
+	const resolveModelOption =
+		options.resolveModel ??
+		(options.model ? () => ({ model: options.model, source: "inherit" as const }) : undefined);
 	const registry = new TaskRegistry({
 		concurrency: options.concurrency ?? 4,
 		resolveAgent: (name) => known.find((agent) => agent.name === name),
@@ -123,7 +128,7 @@ function harness(
 			updates++;
 		},
 		onDelivery: (delivery) => deliveries.push(delivery),
-		...(options.model ? { resolveModel: () => options.model } : {}),
+		...(resolveModelOption ? { resolveModel: resolveModelOption } : {}),
 		...(options.maxTokens ? { maxTokensPerTask: options.maxTokens } : {}),
 		...(options.limitsError
 			? { resolveLimits: () => ({ error: options.limitsError! }) }
@@ -500,6 +505,67 @@ test("a Task records the model it was launched with", () => {
 	const task = h.registry.start("explore", "first").task!;
 	assert.equal(task.model, "cliproxyapi/small");
 	assert.equal(h.launches[0]?.request.model, "cliproxyapi/small");
+});
+
+test("a per-Task model request reaches resolution and the launcher", () => {
+	const seen: Array<{ requested?: string; reasoning?: Task["reasoning"] }> = [];
+	const h = harness({
+		resolveModel: (_agent, requested, reasoning) => {
+			seen.push({ requested, reasoning });
+			return { model: requested, source: "request", exact: true };
+		},
+	});
+	const task = h.registry.start("explore", "first", undefined, "provider/exact").task!;
+
+	assert.equal(task.requestedModel, "provider/exact");
+	assert.equal(task.model, "provider/exact");
+	assert.deepEqual(seen, [{ requested: "provider/exact", reasoning: undefined }]);
+	assert.equal(h.launches[0]?.request.model, "provider/exact");
+});
+
+test("a per-Task reasoning level overrides the agent effort and survives resume", () => {
+	const h = harness({ limits: { effort: "low" } });
+	const task = h.registry.start("explore", "first", undefined, undefined, undefined, "high").task!;
+
+	assert.equal(task.reasoning, "high");
+	assert.equal(task.limits?.effort, "high");
+	assert.equal(h.launches[0]?.request.limits.effort, "high");
+
+	h.launches[0]?.emit({ kind: "started", sessionFile: "/sessions/child.jsonl" });
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+	assert.equal(h.registry.resume(task.id, "continue").ok, true);
+	assert.equal(h.launches[1]?.request.limits.effort, "high", "the resume keeps the per-Task level");
+});
+
+test("a resumed Task keeps its exact model even when only the resolved model was recorded", () => {
+	const requests: Array<string | undefined> = [];
+	const h = harness({
+		resolveModel: (_agent, requested) => {
+			requests.push(requested);
+			return requested ? { model: requested, source: "request", exact: true } : { model: "agent/model", source: "agent-mapping" };
+		},
+	});
+	const task = h.registry.start("explore", "first", undefined, "provider/exact").task!;
+	h.launches[0]?.emit({ kind: "started", sessionFile: "/sessions/child.jsonl" });
+	h.launches[0]?.emit({ kind: "settled", answer: "done" });
+
+	// Simulate a Task restored from an older Parent entry that kept model but
+	// not requestedModel; the resume must not fall back to the agent's model.
+	const restored = h.registry.get(task.id)!;
+	restored.requestedModel = undefined;
+	assert.equal(h.registry.resume(task.id, "continue").ok, true);
+	assert.equal(h.launches[1]?.request.model, "provider/exact");
+	assert.deepEqual(requests, ["provider/exact", "provider/exact"]);
+});
+
+test("a model resolution error fails the Task before any child starts", () => {
+	const h = harness({ resolveModel: () => ({ source: "request", error: 'Unknown model "turbo".' }) });
+	const result = h.registry.start("explore", "first", undefined, "turbo");
+
+	assert.equal(result.ok, true);
+	assert.equal(h.launches.length, 0);
+	assert.equal(h.registry.get(result.task!.id)?.state, "failed");
+	assert.match(h.deliveries[0]?.content ?? "", /Unknown model "turbo"/);
 });
 
 test("a Task over its token budget is stopped with an explanation", () => {

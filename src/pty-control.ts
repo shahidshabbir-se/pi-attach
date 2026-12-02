@@ -12,6 +12,7 @@ import {
 	type PtyCommand,
 	type PtySessionEvent,
 } from "./pty-protocol.ts";
+import { controlResponse, requestNestedControl } from "./nested-control.ts";
 
 /**
  * Child side of the PTY control channel.
@@ -436,7 +437,43 @@ class ControlBridge implements PtyControlBridge {
 				case "get_last_assistant_text":
 					this.respond(command, { text: this.lastAssistantText ?? lastAssistantText(ctx.sessionManager.getEntries()) });
 					return;
+				case "get_state":
+					// The Parent's settle gate asks before emitting a Delivery: a nested
+					// follow-up may already be streaming or queued even when the ledger
+					// has no live Task yet.
+					this.respond(command, { isStreaming: !ctx.isIdle(), hasPendingMessages: ctx.hasPendingMessages?.() === true });
+					return;
+				case "nested_attach":
+					void this.nested(command, { action: "attach", taskId: command.taskId });
+					return;
+				case "nested_detach":
+					void this.nested(command, { action: "detach" });
+					return;
+				case "nested_stop":
+					void this.nested(command, { action: "stop", taskId: command.taskId });
+					return;
+				case "nested_resume":
+					void this.nested(command, { action: "resume", taskId: command.taskId, message: command.message });
+					return;
+				case "embedded_list":
+					void this.nested(command, { action: "embedded-list", visible: command.visible });
+					return;
 			}
+		} catch (error) {
+			this.reject(command, error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	/** Route a nested request to this child's own pi-attach UI and answer the Parent. */
+	private async nested(
+		command: Extract<PtyCommand, { type: "nested_attach" | "nested_detach" | "nested_stop" | "nested_resume" | "embedded_list" }>,
+		request: { action: "attach" | "detach" | "stop" | "resume" | "embedded-list"; taskId?: string; message?: string; visible?: boolean },
+	): Promise<void> {
+		try {
+			const result = await requestNestedControl(this.api, request);
+			const response = controlResponse(result);
+			if (response.success) this.respond(command, response.data);
+			else this.reject(command, response.error ?? "Nested control failed.");
 		} catch (error) {
 			this.reject(command, error instanceof Error ? error.message : String(error));
 		}

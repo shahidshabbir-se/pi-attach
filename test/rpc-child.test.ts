@@ -78,6 +78,16 @@ test("a resumed child continues its session and skips the system prompt", () => 
 	assert.ok(!resumed.includes("--append-system-prompt"), "the restored session already has its prompt");
 });
 
+test("a resumed child still receives its exact model and reasoning level", () => {
+	const resumed = childArgs(
+		{ ...request({ model: "provider/exact" }, { effort: "high" }), resumeSessionFile: "/sessions/subagents/child.jsonl" },
+		{ promptFile: "/p", parentModel: "parent/model" },
+	);
+	assert.equal(valueOf(resumed, "--model"), "provider/exact");
+	assert.equal(valueOf(resumed, "--thinking"), "high");
+	assert.equal(valueOf(resumed, "--session"), "/sessions/subagents/child.jsonl");
+});
+
 test("tool selection and the extension opt-out are passed through", () => {
 	const args = childArgs(request({ tools: ["read", "grep"], extensions: "none" }), { promptFile: "/p", guardExtension: "/ext/session-guard.ts" });
 	assert.equal(args[args.indexOf("--tools") + 1], "read,grep");
@@ -430,7 +440,10 @@ function requestBase(dir: string): LaunchRequest {
 	};
 }
 
-function holdFixture(): { root: string; sessionDir: string; fake: FakeChild; events: string[]; answers: string[] } {
+function holdFixture(options: {
+	status?: () => { isStreaming: boolean; pendingMessageCount: number };
+	lastText?: () => string;
+} = {}): { root: string; sessionDir: string; fake: FakeChild; events: string[]; answers: string[] } {
 	const root = mkdtempSync(join(tmpdir(), "pi-attach-hold-"));
 	const sessionDir = join(root, "sessions");
 	mkdirSync(sessionDir, { recursive: true });
@@ -442,11 +455,22 @@ function holdFixture(): { root: string; sessionDir: string; fake: FakeChild; eve
 		if (command.type === "get_last_assistant_text") {
 			fake.stdout.emit(
 				"data",
-				`${JSON.stringify({ type: "response", id: command.id, success: true, data: { text: "final answer" } })}\n`,
+				`${JSON.stringify({ type: "response", id: command.id, success: true, data: { text: options.lastText?.() ?? "final answer" } })}\n`,
 			);
 		}
 		if (command.type === "get_session_stats") {
 			fake.stdout.emit("data", `${JSON.stringify({ type: "response", id: command.id, success: true, data: {} })}\n`);
+		}
+		if (command.type === "get_state") {
+			fake.stdout.emit(
+				"data",
+				`${JSON.stringify({
+					type: "response",
+					id: command.id,
+					success: true,
+					data: options.status?.() ?? { isStreaming: false, pendingMessageCount: 0 },
+				})}\n`,
+			);
 		}
 		return true;
 	};
@@ -481,6 +505,7 @@ test("a child that delegated is not settled until its nested Task's turn ends", 
 
 	// The nested Task finishes; the child's own follow-up turn is the delivery.
 	ledgerWith(sessionDir, taskId, "done");
+	fake.stdout.emit("data", `${JSON.stringify({ type: "agent_start" })}\n`);
 	fake.stdout.emit("data", `${JSON.stringify({ type: "agent_settled" })}\n`);
 	await new Promise((resolve) => setTimeout(resolve, 50));
 	assert.equal(events.filter((event) => event === "settled").length, 1, "settles once, after the follow-up turn");
@@ -501,4 +526,130 @@ test("a child with no ledger settles after a short grace", async () => {
 	assert.equal(events.filter((event) => event === "settled").length, 1);
 
 	rmSync(root, { recursive: true, force: true });
+});
+
+async function until<T>(read: () => T | undefined, label: string, timeoutMs = 3000): Promise<T> {
+	const started = Date.now();
+	for (;;) {
+		const value = read();
+		if (value !== undefined) return value;
+		if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+}
+
+test("a nested delivery that starts after the grace period is not truncated", { timeout: 5000 }, async () => {
+	const latest = { text: "STANDARDS_ONLY", streaming: false, pending: 0 };
+	let probes = 0;
+	const { root, sessionDir, fake } = holdFixture({
+		lastText: () => latest.text,
+		status: () => {
+			probes += 1;
+			return { isStreaming: latest.streaming, pendingMessageCount: latest.pending };
+		},
+	});
+	const taskId = "sa-child";
+	// The nested Task is already done in the ledger when the first turn ends, so
+	// no hold is entered. The old code armed a 600ms grace timer here; the
+	// delivery then started a follow-up run and the timer truncated it.
+	ledgerWith(sessionDir, taskId, "done");
+	const delivered: Array<{ kind: string; answer?: string }> = [];
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+		nestedGraceMs: 60,
+	});
+	const base = requestBase(root);
+	const handle = launcher.launch({
+		...base,
+		task: { ...base.task, id: taskId },
+		emit: (event) => delivered.push(event),
+	});
+	const record = (value: object) => fake.stdout.emit("data", `${JSON.stringify(value)}\n`);
+
+	try {
+		record({ type: "agent_start" });
+		record({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "STANDARDS_ONLY" }], stopReason: "stop" } });
+		record({ type: "agent_settled", aborted: false });
+		await new Promise((resolve) => setTimeout(resolve, 15));
+
+		// The nested Task's Delivery starts a follow-up run, whose answer is still
+		// streaming when the old grace timer would have fired.
+		latest.streaming = true;
+		latest.text = "PARTIAL_CORRECTION_STILL_STREAMING";
+		record({ type: "agent_start" });
+		record({ type: "message_start", message: { role: "assistant", content: [] } });
+		await new Promise((resolve) => setTimeout(resolve, 120));
+		assert.equal(
+			delivered.some((event) => event.kind === "settled" || event.kind === "failed"),
+			false,
+			"no settle while the follow-up run is streaming",
+		);
+		latest.streaming = false;
+		latest.text = "FULL_FEEDBACK_SECOND_TURN";
+		record({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "FULL_FEEDBACK_SECOND_TURN" }], stopReason: "stop" },
+		});
+		record({ type: "agent_end" });
+		record({ type: "agent_settled", aborted: false });
+		const settled = await until(() => delivered.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
+		assert.equal(settled.kind, "settled");
+		assert.equal(settled.answer, "FULL_FEEDBACK_SECOND_TURN");
+		assert.equal(delivered.filter((event) => event.kind === "settled").length, 1, "settles once, with the follow-up answer");
+		assert.ok(probes > 0, "the launcher asked Pi for control status instead of trusting the timer");
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a queued delivery keeps the Task open even before its run starts", { timeout: 5000 }, async () => {
+	const latest = { text: "STANDARDS_ONLY", streaming: false, pending: 1 };
+	const { root, sessionDir, fake } = holdFixture({
+		lastText: () => latest.text,
+		status: () => ({ isStreaming: latest.streaming, pendingMessageCount: latest.pending }),
+	});
+	const taskId = "sa-child";
+	ledgerWith(sessionDir, taskId, "done");
+	const delivered: Array<{ kind: string; answer?: string }> = [];
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+		nestedGraceMs: 40,
+	});
+	const base = requestBase(root);
+	const handle = launcher.launch({ ...base, task: { ...base.task, id: taskId }, emit: (event) => delivered.push(event) });
+	const record = (value: object) => fake.stdout.emit("data", `${JSON.stringify(value)}\n`);
+
+	try {
+		record({ type: "agent_start" });
+		record({ type: "agent_settled", aborted: false });
+		// The delivery is queued behind the boundary, so status is the only signal
+		// that the Task is not finished. Several grace periods must not settle it.
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		assert.equal(delivered.some((event) => event.kind === "settled" || event.kind === "failed"), false, "a pending delivery blocks settlement");
+
+		latest.pending = 0;
+		latest.streaming = true;
+		latest.text = "PARTIAL_CORRECTION_STILL_STREAMING";
+		record({ type: "agent_start" });
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(delivered.some((event) => event.kind === "settled" || event.kind === "failed"), false, "the queued run is not truncated");
+
+		latest.streaming = false;
+		latest.text = "FULL_FEEDBACK_SECOND_TURN";
+		record({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "FULL_FEEDBACK_SECOND_TURN" }], stopReason: "stop" } });
+		record({ type: "agent_end" });
+		record({ type: "agent_settled", aborted: false });
+		const settled = await until(() => delivered.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
+		assert.equal(settled.answer, "FULL_FEEDBACK_SECOND_TURN");
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
 });
