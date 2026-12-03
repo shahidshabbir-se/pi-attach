@@ -213,8 +213,8 @@ function hintRows(plain: readonly string[]): string[] {
 	return [...plain.slice(top, bottom + 1), ...tail];
 }
 
-/** A single-line editor can yield Down even with a draft; multiline editors and unknown layouts keep it. */
-export function screenHasNavigableEditor(lines: readonly string[]): boolean {
+/** Down leaves the editor only at its last visible row; unknown layouts fail closed. */
+export function screenHasNavigableEditor(lines: readonly string[], cursorRow?: number): boolean {
 	const plain = plainLines(lines);
 	const rules: number[] = [];
 	plain.forEach((line, index) => { if (isRuleRow(line)) rules.push(index); });
@@ -226,7 +226,8 @@ export function screenHasNavigableEditor(lines: readonly string[]): boolean {
 	// Their selection marker owns the arrows even when the draft is one line.
 	const below = plain.slice(bottom + 1);
 	if (below.some((line) => /^\s*[→❯]\s+\S/.test(line))) return false;
-	return editorRows.length === 1;
+	if (editorRows.length === 1) return true;
+	return editorRows.length > 1 && cursorRow === bottom - 1;
 }
 
 /** Whether the child's keyboard-owning rows advertise `hint` or a picker header. */
@@ -525,7 +526,7 @@ export class PtyCompositeView implements Component {
 
 	/** Whether Down can safely return focus to the Parent list. */
 	hasNavigableEditor(): boolean {
-		return screenHasNavigableEditor(this.lastFrame?.lines ?? []);
+		return screenHasNavigableEditor(this.lastFrame?.lines ?? [], this.lastFrame?.cursor?.y);
 	}
 
 	/** Whether a real dialog is open, excluding a running turn's interrupt hint. */

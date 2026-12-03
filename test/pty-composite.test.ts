@@ -24,6 +24,8 @@ test("single-line child draft can return to the parent list without stealing pic
 	assert.equal(screenHasNavigableEditor([rule, "", rule, "footer"]), true);
 	assert.equal(screenHasNavigableEditor([rule, "typed text", rule, "footer"]), true);
 	assert.equal(screenHasNavigableEditor([rule, "line one", "line two", rule, "footer"]), false);
+	assert.equal(screenHasNavigableEditor([rule, "line one", "line two", rule, "footer"], 1), false);
+	assert.equal(screenHasNavigableEditor([rule, "line one", "line two", rule, "footer"], 2), true);
 	assert.equal(screenHasNavigableEditor([rule, "/", rule, "→ settings", "  model"]), false);
 	assert.equal(screenHasExplicitDialog([rule, "/", rule, "→ settings", "  model"]), true);
 	assert.equal(screenHasNavigableEditor([rule, "Subagents", "↑↓ navigate  enter select  escape/ctrl+c cancel", rule]), false);

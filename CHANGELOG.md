@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.7] - 2026-12-03
+
+- In an attached child, Down at the bottom of a wrapped draft focuses the Parent Agent List without losing the draft. Down above the last line still moves the cursor; pickers and autocomplete keep their keys.
+- Added a real-TUI regression probe for Down from an empty, focused child input selecting `main`. The intermittent failure reported in a user session was not reproduced.
+
 ## [0.3.6] - 2026-12-02
 
 - PTY children no longer inherit the Parent's Herdr pane identity, preventing nested sessions from reporting against the Parent's pane.

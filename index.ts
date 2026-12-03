@@ -1910,8 +1910,8 @@ export default function (pi: ExtensionAPI) {
 			// second Esc stops a live child. Only the detach key's child-side
 			// handling is left in pty-composite.
 			if (compositeView && !navMode) {
-				// Down on a single-line child editor returns to the Parent list and
-				// preserves its draft. Pickers and multiline editors keep the key.
+				// Down at the bottom of the child editor returns to the Parent list
+				// and preserves its draft. Pickers and earlier editor rows keep it.
 				if (!isKeyRelease(data) && matchesKey(data, Key.down) && !embeddedListHidden && compositeView.hasNavigableEditor()) {
 					navMode = true;
 					selection.select(0, selectionKeys());

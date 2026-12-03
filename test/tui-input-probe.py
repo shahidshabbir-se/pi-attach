@@ -4,7 +4,7 @@
 Run with: python3 test/tui-input-probe.py
 No provider, model call, user session, or extra extension is required.
 
-Three cases are exercised against a real Pi TUI:
+Four cases are exercised against a real Pi TUI:
 
 1. `/agents` inside an attached child: the child picker owns Up/Down and Esc,
    and the Parent Agent List does not move behind it.
@@ -12,6 +12,7 @@ Three cases are exercised against a real Pi TUI:
    and Esc closes the picker instead of the viewer or the Task.
 3. Pi's native `/resume` in the Parent: the Agent List does not intercept the
    picker's navigation while a Subagent is active.
+4. Down from the reopened child's empty input focuses the Parent Agent List.
 """
 import fcntl
 import json
@@ -223,7 +224,20 @@ def case_parent_resume(directory):
         session.close()
 
 
+def case_empty_child_input(directory):
+    session = Session(directory, fixtures(directory, "done"), load_extension=True)
+    try:
+        attach_first_task(session)
+        focused = session.send(b"\x1b")
+        assert "↓ list" in focused and PARENT_LIST_HINT not in focused, "child input did not gain focus"
+        down = session.send(b"\x1b[B")
+        assert PARENT_LIST_HINT in down and "❯ ◯ main" in down, "Down did not select main from empty child input"
+        print("PASS empty child input: Down selects main without typing a draft")
+    finally:
+        session.close()
+
+
 if __name__ == "__main__":
-    for case in (case_attached_agents, case_attached_resume, case_parent_resume):
+    for case in (case_attached_agents, case_attached_resume, case_parent_resume, case_empty_child_input):
         with tempfile.TemporaryDirectory(prefix="pi-input-probe-") as directory:
             case(directory)
