@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.8] - 2026-12-03
+
+- Fix Down from the child input when its top border contains a long model or activity label. Down now focuses the Parent Agent List from empty input or the last line of a draft without stopping the child or losing the draft.
+
 ## [0.3.7] - 2026-12-03
 
 - In an attached child, Down at the bottom of a wrapped draft focuses the Parent Agent List without losing the draft. Down above the last line still moves the cursor; pickers and autocomplete keep their keys.

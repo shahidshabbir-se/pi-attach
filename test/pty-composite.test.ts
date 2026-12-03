@@ -32,6 +32,17 @@ test("single-line child draft can return to the parent list without stealing pic
 	assert.equal(screenHasNavigableEditor(["unknown layout"]), false);
 });
 
+test("Down recognizes the child editor under a long model and activity status", () => {
+	const top = "─ ⠙ Crystallizing… " + "─".repeat(45) + " $0.00 - opendesign/deepseek-v4.1-flash-eco - low - 0.8%/1.0M ─";
+	const bottom = "─".repeat(Array.from(top).length);
+	const screen = (rows: string[], below: string[] = []) => ["child transcript", top, ...rows, bottom, ...below, "child footer"];
+	assert.equal(screenHasNavigableEditor(screen([""]), 2), true, "empty editor");
+	assert.equal(screenHasNavigableEditor(screen(["some draft"]), 2), true, "single-line draft");
+	assert.equal(screenHasNavigableEditor(screen(["first line", "next line"]), 2), false, "cursor can still move down");
+	assert.equal(screenHasNavigableEditor(screen(["first line", "next line"]), 3), true, "cursor at the bottom of a draft");
+	assert.equal(screenHasNavigableEditor(screen(["/"], ["→ settings", "  model"]), 2), false, "autocomplete keeps Down");
+});
+
 test("the child is one contiguous viewport, including a blank first row", () => {
 	const session = new FakeSession();
 	session.frameLines = ["", "CHILD HEADER", "BODY", "CHILD INPUT", "CHILD FOOTER"];

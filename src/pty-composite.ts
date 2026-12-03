@@ -167,9 +167,8 @@ const RULE_CHAR_RE = /[─━]/g;
 /** Shortest run of rule characters still treated as a rule (very narrow terminals). */
 const MIN_RULE_CHARS = 6;
 /**
- * How much non-rule text a rule row may carry. Pi embeds a status in the editor's
- * top border (`── esc to interrupt ─────`, `↑ 12 more`), so a rule is not always
- * blank; a transcript line is prose and never matches.
+ * Keep the short-label check for borders without rules at both ends, such as
+ * clipped status rows. Full borders can carry longer model and activity labels.
  */
 const MAX_RULE_STATUS = 60;
 /** Rows from the bottom that are still considered when a screen shows no rule. */
@@ -188,7 +187,11 @@ function plainLines(lines: readonly string[]): string[] {
  */
 function isRuleRow(line: string): boolean {
 	if (line.replace(/[^─━]/g, "").length < MIN_RULE_CHARS) return false;
-	return line.replace(RULE_CHAR_RE, "").trim().length <= MAX_RULE_STATUS;
+	if (line.replace(RULE_CHAR_RE, "").trim().length <= MAX_RULE_STATUS) return true;
+	const trimmed = line.trim();
+	// A status-heavy border still starts and ends with rule glyphs, with an
+	// unbroken separator between the activity label and the model/status block.
+	return /^[─━].*[─━]$/.test(trimmed) && /[─━]{6,}/.test(trimmed);
 }
 
 /**
