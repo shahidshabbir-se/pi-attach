@@ -9,7 +9,7 @@ import type { AgentDefinition } from "../src/agents.ts";
 import { inheritEnvironment } from "../src/environment.ts";
 import { childArgs, createLineSplitter, createRpcLauncher } from "../src/rpc-child.ts";
 import { readSessionHeader } from "../src/session-tree.ts";
-import type { LaunchLimits, LaunchRequest, Task } from "../src/tasks.ts";
+import type { ChildEvent, LaunchLimits, LaunchRequest, Task } from "../src/tasks.ts";
 
 const request = (agent: Partial<AgentDefinition> = {}, limits: LaunchLimits = {}): LaunchRequest => {
 	const task: Task = {
@@ -646,6 +646,76 @@ test("a queued delivery keeps the Task open even before its run starts", { timeo
 		record({ type: "agent_settled", aborted: false });
 		const settled = await until(() => delivered.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
 		assert.equal(settled.answer, "FULL_FEEDBACK_SECOND_TURN");
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a terminal length stop fails the Task instead of reporting completed", async () => {
+	const { root, fake } = holdFixture({ lastText: () => "" });
+	const delivered: Array<{ kind: string; answer?: string; error?: string; partial?: string }> = [];
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+		nestedGraceMs: 30,
+	});
+	const handle = launcher.launch({ ...requestBase(root), emit: (event) => delivered.push(event) });
+	const record = (value: object) => fake.stdout.emit("data", `${JSON.stringify(value)}\n`);
+
+	try {
+		record({ type: "agent_start" });
+		// The real repro: Pi's final assistant message hit 16,384 output tokens,
+		// produced no text or tool calls, and stopReason was "length".
+		record({ type: "message_end", message: { role: "assistant", content: [], stopReason: "length" } });
+		record({ type: "agent_end" });
+		record({ type: "agent_settled", aborted: false });
+
+		const settled = await until(() => delivered.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
+		assert.equal(settled.kind, "failed", "a token-limit stop is not a completed answer");
+		assert.equal(delivered.some((event) => event.kind === "settled"), false);
+		if (settled.kind === "failed") {
+			assert.match(settled.error, /response was truncated .*output token limit/);
+			assert.match(settled.error, /higher max output limit or split the Task/);
+			assert.equal(settled.partial, "");
+		}
+	} finally {
+		fake.exitCode = 0;
+		fake.emit("exit", 0, null);
+		handle.stop();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a successful assistant message after a length stop preserves recovery", async () => {
+	const latest = { text: "" };
+	const { root, fake } = holdFixture({ lastText: () => latest.text });
+	const delivered: Array<{ kind: string; answer?: string; error?: string }> = [];
+	const launcher = createRpcLauncher({
+		invocation: { command: "pi", args: [] },
+		spawnChild: (() => fake) as never,
+		nestedGraceMs: 30,
+	});
+	const handle = launcher.launch({ ...requestBase(root), emit: (event) => delivered.push(event) });
+	const record = (value: object) => fake.stdout.emit("data", `${JSON.stringify(value)}\n`);
+
+	try {
+		record({ type: "agent_start" });
+		record({ type: "message_end", message: { role: "assistant", content: [], stopReason: "length" } });
+		// Pi retries after the cut-off. That later run owns the outcome, so the
+		// terminal length must not stick once a complete message arrives.
+		latest.text = "RECOVERED_ANSWER";
+		record({ type: "agent_start" });
+		record({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "RECOVERED_ANSWER" }], stopReason: "stop" } });
+		record({ type: "agent_end" });
+		record({ type: "agent_settled", aborted: false });
+
+		const settled = await until(() => delivered.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
+		assert.equal(settled.kind, "settled");
+		assert.equal(settled.answer, "RECOVERED_ANSWER");
+		assert.equal(delivered.some((event) => event.kind === "failed"), false);
 	} finally {
 		fake.exitCode = 0;
 		fake.emit("exit", 0, null);

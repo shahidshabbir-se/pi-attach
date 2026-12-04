@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.9] - 2026-12-04
+
+- Report final responses cut off by the model's output-token limit as failed Tasks in PTY and RPC. A later successful response can still recover the Task.
+- Let the parent continue a finished Task it owns with `task({ resume: "sa-…", prompt: "…" })`, preserving its handle and saved session. Guide the parent to verify what is missing and prefer resume over launching a replacement.
+
 ## [0.3.8] - 2026-12-03
 
 - Fix Down from the child input when its top border contains a long model or activity label. Down now focuses the Parent Agent List from empty input or the last line of a draft without stopping the child or losing the draft.

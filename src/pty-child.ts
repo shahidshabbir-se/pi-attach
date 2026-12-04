@@ -990,11 +990,7 @@ class PtyChildRun {
 				if (reported) this.emitUsage(reported);
 				else void this.refreshUsage();
 				if (message?.role !== "assistant" || !Array.isArray(message.content)) return;
-				if (message.stopReason === "error") {
-					this.assistantError = typeof message.errorMessage === "string" ? message.errorMessage : "The model returned an error.";
-				} else {
-					this.assistantError = undefined;
-				}
+				this.assistantError = assistantFailure(message);
 				for (const [index, block] of message.content.entries()) {
 					if (typeof block !== "object" || block === null) continue;
 					const content = block as Record<string, unknown>;
@@ -1362,6 +1358,24 @@ function usageFromStats(data: unknown): Usage | undefined {
 		costUsd: cost,
 		contextPercent: typeof context.percent === "number" ? context.percent : undefined,
 	};
+}
+
+/**
+ * Failure for a finalized assistant message, if the run did not complete.
+ *
+ * Pi reports a token-limit cut-off as `stopReason: "length"`: the model never
+ * finished, so any text is partial and the Task must not look completed. A
+ * later assistant message overwrites this outcome, so a successful retry or
+ * compaction still settles normally.
+ */
+function assistantFailure(message: Record<string, unknown>): string | undefined {
+	if (message.stopReason === "error") {
+		return typeof message.errorMessage === "string" ? message.errorMessage : "The model returned an error.";
+	}
+	if (message.stopReason === "length") {
+		return 'The subagent\'s response was truncated at the model\'s output token limit (stopReason "length"). Retry with a higher max output limit or split the Task into smaller steps.';
+	}
+	return undefined;
 }
 
 function usageFromUpdate(value: unknown): Usage | undefined {

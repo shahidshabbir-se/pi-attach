@@ -1309,3 +1309,89 @@ test("a queued nested delivery keeps the PTY Task open before its run starts", {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("a terminal length stop fails the PTY Task instead of reporting completed", { timeout: 5000 }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-length-"));
+	const fake = new FakePty();
+	const events: ChildEvent[] = [];
+	let sim: SimChild | undefined;
+	let handle: PtyLaunchHandle | undefined;
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		nestedGraceMs: 30,
+		spawnPty: (_command, _args, options) => {
+			sim = new SimChild(options.env, { lastText: "" });
+			void sim.connect();
+			return fake;
+		},
+	});
+
+	try {
+		handle = launcher.launch({ ...requestBase(dir), emit: (event) => events.push(event) });
+		await waitFor(() => (sim?.commands.some((entry) => entry.type === "prompt") ? true : undefined), "prompt");
+
+		// The real repro: a final assistant message with no text, no tool calls
+		// and stopReason "length" must fail, not settle as completed.
+		sim!.event({ type: "agent_start" });
+		sim!.event({ type: "message_end", message: { role: "assistant", content: [], stopReason: "length" } });
+		sim!.event({ type: "agent_end" });
+		sim!.event({ type: "agent_settled", aborted: false });
+
+		const settled = await waitFor(() => events.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
+		assert.equal(settled.kind, "failed", "a token-limit stop is not a completed answer");
+		assert.equal(events.some((event) => event.kind === "settled"), false);
+		if (settled.kind === "failed") {
+			assert.match(settled.error, /response was truncated .*output token limit/);
+			assert.match(settled.error, /higher max output limit or split the Task/);
+			assert.equal(settled.partial, "");
+		}
+	} finally {
+		handle?.stop();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a successful PTY message after a length stop preserves recovery", { timeout: 5000 }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-attach-pty-length-recovery-"));
+	const fake = new FakePty();
+	const events: ChildEvent[] = [];
+	const latest = { text: "" };
+	let sim: SimChild | undefined;
+	let handle: PtyLaunchHandle | undefined;
+	const launcher = createPtyLauncher({
+		invocation: { command: "pi", args: [] },
+		stopGraceMs: 20,
+		nestedGraceMs: 30,
+		spawnPty: (_command, _args, options) => {
+			sim = new SimChild(options.env, { lastText: () => latest.text });
+			void sim.connect();
+			return fake;
+		},
+	});
+
+	try {
+		handle = launcher.launch({ ...requestBase(dir), emit: (event) => events.push(event) });
+		await waitFor(() => (sim?.commands.some((entry) => entry.type === "prompt") ? true : undefined), "prompt");
+
+		sim!.event({ type: "agent_start" });
+		sim!.event({ type: "message_end", message: { role: "assistant", content: [], stopReason: "length" } });
+		// Pi retries after the cut-off. That later run owns the outcome, so the
+		// terminal length must not stick once a complete message arrives.
+		latest.text = "RECOVERED_ANSWER";
+		sim!.event({ type: "agent_start" });
+		sim!.event({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "RECOVERED_ANSWER" }], stopReason: "stop" } });
+		sim!.event({ type: "agent_end" });
+		sim!.event({ type: "agent_settled", aborted: false });
+
+		const settled = await waitFor(() => events.find((event) => event.kind === "settled" || event.kind === "failed"), "settlement");
+		assert.equal(settled.kind, "settled");
+		if (settled.kind === "settled") assert.equal(settled.answer, "RECOVERED_ANSWER");
+		assert.equal(events.some((event) => event.kind === "failed"), false);
+	} finally {
+		handle?.stop();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});

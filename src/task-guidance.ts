@@ -14,7 +14,7 @@ export function taskDescription(
 	modelFor?: (name: string) => string | undefined,
 ): string {
 	return [
-		"Delegate one task to a background Subagent with its own context. Returns a handle immediately; the result arrives later as a follow-up message. Issue several calls for independent work in parallel.",
+		"Delegate a new task to a background Subagent with agent and prompt, or continue a finished Task owned by this session with resume (its handle) and prompt. Returns a handle immediately; the result arrives later as a follow-up message. Issue several calls for independent work in parallel.",
 		'',
 		'Use task before broad codebase exploration (for example "find every caller of X", "locate all implementations of Y across packages", or "trace how Z fits together") and for independent substantial work (a multi-step implementation, review, or research job). For a single known path, one symbol lookup, or a search you can finish in one or two direct calls, use direct tools instead.',
 		'',
@@ -42,6 +42,7 @@ export function taskPromptGuidelines(agents: readonly AgentDefinition[]): string
 			? ["For public pages, use a direct web-fetch tool when available. Otherwise use task with web-researcher, providing full URLs and the question. Use authenticated integrations for private resources."]
 			: []),
 		"Do not poll or re-delegate a task that is still running: wait for its follow-up message.",
+		'If a finished Task did not deliver the requested work, verify what is missing and prefer task({ resume: handle, prompt: "focused follow-up" }) to launching a replacement. Reuse its saved context; start a new Task only when resume is unavailable or you need a different worker.',
 		"Issue several task calls when the work is independent; they run concurrently.",
 		'Pass task a short Title Case name (3-6 words, no trailing period) that says what the Task does, such as "Inspect ADR files"; it labels the Task in the interface.',
 		'task\'s optional model argument takes a declared role such as "fast" or an exact provider/model-id such as "provider/model"; it never falls back to another model. Omit it unless the Task genuinely needs a different model from the agent\'s configured one.',

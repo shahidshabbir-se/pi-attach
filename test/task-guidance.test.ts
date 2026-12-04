@@ -31,6 +31,11 @@ test("the task description says when to delegate before exploring", () => {
 	assert.match(TASK_PROMPT_SNIPPET, /independent substantial work/i);
 });
 
+test("the tool advertises same-session resume before replacement", () => {
+	assert.match(taskDescription(fullRoster), /finished Task owned by this session with resume/);
+	assert.match(taskPromptGuidelines(fullRoster).join("\n"), /prefer task\(\{ resume: handle, prompt:/);
+});
+
 test("the guidelines delegate broad discovery before the Parent starts searching", () => {
 	const guidelines = taskPromptGuidelines(fullRoster);
 	const exploration = guidelines.find((guideline) => guideline.includes("Before you start exploring"));

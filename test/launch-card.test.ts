@@ -78,6 +78,7 @@ async function harness() {
 	return {
 		events,
 		tools,
+		ctx,
 		notices,
 		async shutdown() {
 			await events.session_shutdown?.();
@@ -111,6 +112,29 @@ function card(definition: any, state: string) {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("task resume continues a local handle and rejects mixed launch options", async () => {
+	const originalResume = TaskRegistry.prototype.resume;
+	const calls: Array<[string, string]> = [];
+	TaskRegistry.prototype.resume = function (id, prompt) {
+		calls.push([id, prompt]);
+		return { ok: true, task: { ...liveTask(), id, prompt } };
+	};
+	const setup = await harness();
+	try {
+		const execute = (params: object) => setup.tools.task.execute("call", params, undefined, undefined, setup.ctx);
+		assert.equal((await execute({ resume: "sa-live", agent: "explore", prompt: "Continue" })).isError, true);
+		assert.equal((await execute({ prompt: "No target" })).isError, true);
+		assert.deepEqual(calls, []);
+		const result = await execute({ resume: "sa-live", prompt: "Continue" });
+		assert.deepEqual(calls, [["sa-live", "Continue"]]);
+		assert.equal(result.details.handle, "sa-live");
+		assert.match(result.content[0].text, /Resumed explore/);
+	} finally {
+		await setup.shutdown();
+		TaskRegistry.prototype.resume = originalResume;
+	}
+});
 
 test("clicking a live launch card attaches instead of expanding the result", async () => {
 	const originalGet = TaskRegistry.prototype.get;

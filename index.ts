@@ -1664,7 +1664,8 @@ export default function (pi: ExtensionAPI) {
 		promptSnippet: TASK_PROMPT_SNIPPET,
 		promptGuidelines: taskPromptGuidelines(taskAgents),
 		parameters: Type.Object({
-			agent: Type.String({ description: "Name of the agent definition to run" }),
+			agent: Type.Optional(Type.String({ description: "Name of the agent definition to run for a new Task" })),
+			resume: Type.Optional(Type.String({ description: "Handle of a finished Task owned by this session to continue in its saved session. Use with prompt instead of agent or launch options." })),
 			name: Type.Optional(Type.String({ description: "Short Title Case name for this Task, e.g. \"Inspect ADR files\"" })),
 			model: Type.Optional(
 				Type.String({
@@ -1684,31 +1685,42 @@ export default function (pi: ExtensionAPI) {
 			isolate: Type.Optional(
 				Type.Boolean({ description: "Run in its own git worktree, so this Task cannot touch the Parent's files. Off unless the agent asks for it." }),
 			),
-			prompt: Type.String({ description: "Complete, self-contained instructions for the subagent" }),
+			prompt: Type.String({ description: "Complete instructions for a new Subagent, or a focused follow-up when resuming" }),
 		}),
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const current = ensureRegistry(ctx);
 			const fail = (text: string) => ({
 				content: [{ type: "text" as const, text }],
-				details: { handle: "", agent: params.agent, title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
+				details: { handle: "", agent: params.agent ?? "", title: "", prompt: params.prompt, state: "failed" } satisfies TaskDetails,
 				isError: true,
 			});
 
-			const reasoning = params.reasoning;
-			if (reasoning !== undefined && !isThinkingLevel(reasoning)) {
-				return fail(`Unknown reasoning level "${reasoning}". Use one of ${THINKING_LEVELS.join(", ")}.`);
+			const isResume = params.resume !== undefined;
+			let result: ReturnType<TaskRegistry["start"]>;
+			if (params.resume !== undefined) {
+				const handle = params.resume.trim();
+				if (!handle) return fail("Provide the finished Task's handle in resume.");
+				if (params.agent !== undefined || params.name !== undefined || params.model !== undefined || params.reasoning !== undefined || params.isolate !== undefined) {
+					return fail("Use resume with prompt only; a resumed Task keeps its original agent and launch options.");
+				}
+				if (ptyRuntime?.reopenedFor(handle)) return fail("Close the real Pi TUI viewer before resuming this Subagent.");
+				result = current.resume(handle, params.prompt);
+			} else {
+				if (!params.agent?.trim()) return fail("Provide agent to start a new Task, or resume to continue a finished Task.");
+				const reasoning = params.reasoning;
+				if (reasoning !== undefined && !isThinkingLevel(reasoning)) {
+					return fail(`Unknown reasoning level "${reasoning}". Use one of ${THINKING_LEVELS.join(", ")}.`);
+				}
+				const agent = resolveAgent(params.agent);
+				const resolution = agent
+					? checkModel(ctx, resolveModel(agent.name, agent.model, config, params.model), reasoning)
+					: checkModel(ctx, { source: "inherit" }, reasoning);
+				if (resolution.error) return fail(resolution.error);
+				result = current.start(params.agent, params.prompt, params.name, params.model, params.isolate, reasoning);
 			}
-
-			const agent = resolveAgent(params.agent);
-			const resolution = agent
-				? checkModel(ctx, resolveModel(agent.name, agent.model, config, params.model), reasoning)
-				: checkModel(ctx, { source: "inherit" }, reasoning);
-			if (resolution.error) return fail(resolution.error);
-
-			const result = current.start(params.agent, params.prompt, params.name, params.model, params.isolate, reasoning);
 			if (!result.ok || !result.task) {
-				return fail(result.error ?? "Could not start the task.");
+				return fail(result.error ?? (isResume ? "Could not resume the task." : "Could not start the task."));
 			}
 
 			const task = result.task;
@@ -1718,7 +1730,7 @@ export default function (pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text" as const,
-						text: `Delegated to ${task.agent} (handle ${task.id}). It is ${stateLine}. The result arrives as a follow-up message; do not poll.`,
+						text: `${isResume ? "Resumed" : "Delegated to"} ${task.agent} (handle ${task.id}). It is ${stateLine}. The result arrives as a follow-up message; do not poll.`,
 					},
 				],
 				details: {

@@ -45,11 +45,14 @@ The parent model gets one tool:
 
 ```ts
 task({ agent: "explore", name?: "List ADR files", prompt: "…", model?: "fast", isolate?: true })
+task({ resume: "sa-…", prompt: "Continue from your findings and deliver the missing file." })
 ```
 
 `name` labels the Task in the Agent List and its delivery. `model` asks for a declared role such as `fast`; leave it out unless the Task needs something different. `isolate: true` runs the Task in its own git worktree.
 
 Concurrency is capped (default 4) and the rest queue. `x` in the Agent List stops a Task. Closing Pi stops its children.
+
+If a finished Task has a saved session, its owner can resume it with the same handle and a follow-up prompt. Resume keeps the saved session and launch options. Close any open viewer of that session first.
 
 ## Agents
 
