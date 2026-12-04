@@ -36,6 +36,13 @@ test("the tool advertises same-session resume before replacement", () => {
 	assert.match(taskPromptGuidelines(fullRoster).join("\n"), /prefer task\(\{ resume: handle, prompt:/);
 });
 
+test("the task guidance tells the Parent to yield instead of duplicating or acting on pending work", () => {
+	const guidance = taskPromptGuidelines(fullRoster).join("\n");
+	assert.match(guidance, /do not repeat its work or start fixes that depend on its findings/i);
+	assert.match(guidance, /only work that is independent/i);
+	assert.match(guidance, /end your turn and let the completion notification restart it/i);
+});
+
 test("the guidelines delegate broad discovery before the Parent starts searching", () => {
 	const guidelines = taskPromptGuidelines(fullRoster);
 	const exploration = guidelines.find((guideline) => guideline.includes("Before you start exploring"));

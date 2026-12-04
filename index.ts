@@ -6,7 +6,7 @@ import { Box, Container, Key, Markdown, MouseRegion, Spacer, Text, matchesKey, t
 import { Type } from "typebox";
 import { BUILTIN_AGENTS, THINKING_LEVELS, discoverAgents, isThinkingLevel, resolveLimits, type AgentDefinition, type ThinkingLevel } from "./src/agents.ts";
 import { createAgentMentionProvider, expandBareAgentMention } from "./src/agent-mentions.ts";
-import { TASK_PROMPT_SNIPPET, taskDescription, taskPromptGuidelines } from "./src/task-guidance.ts";
+import { TASK_PROMPT_SNIPPET, TASK_WAIT_GUIDANCE, taskDescription, taskPromptGuidelines } from "./src/task-guidance.ts";
 import { loadConfig, resolveModel } from "./src/config.ts";
 import { validateModelChoice } from "./src/model-choice.ts";
 import { inheritEnvironment, type TaskEnvironment } from "./src/environment.ts";
@@ -363,7 +363,9 @@ export default function (pi: ExtensionAPI) {
 					elapsedMs: delivery.elapsedMs,
 				},
 			},
-			{ deliverAs: "followUp", triggerTurn: true },
+			// Let the current tool batch finish, but don't wait for the whole
+			// parent run: it may keep making calls while waiting for this result.
+			{ deliverAs: "steer", triggerTurn: true },
 		);
 	};
 
@@ -1730,7 +1732,7 @@ export default function (pi: ExtensionAPI) {
 				content: [
 					{
 						type: "text" as const,
-						text: `${isResume ? "Resumed" : "Delegated to"} ${task.agent} (handle ${task.id}). It is ${stateLine}. The result arrives as a follow-up message; do not poll.`,
+						text: `${isResume ? "Resumed" : "Delegated to"} ${task.agent} (handle ${task.id}). It is ${stateLine}. The result arrives as a completion notification. ${TASK_WAIT_GUIDANCE}`,
 					},
 				],
 				details: {

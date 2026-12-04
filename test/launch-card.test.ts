@@ -130,6 +130,7 @@ test("task resume continues a local handle and rejects mixed launch options", as
 		assert.deepEqual(calls, [["sa-live", "Continue"]]);
 		assert.equal(result.details.handle, "sa-live");
 		assert.match(result.content[0].text, /Resumed explore/);
+		assert.match(result.content[0].text, /end your turn and let the completion notification restart it/);
 	} finally {
 		await setup.shutdown();
 		TaskRegistry.prototype.resume = originalResume;

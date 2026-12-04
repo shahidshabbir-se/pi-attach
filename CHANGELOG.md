@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.10] - 2026-12-04
+
+- Deliver background Task results on the Parent's next model request after the active tool batch, instead of waiting for the entire Parent run to finish. If the Parent is idle, the result starts a new turn.
+- Tell the Parent to avoid repeating delegated work or acting on pending findings. If no independent work remains, it should end its turn and wait for the completion notification.
+
 ## [0.3.9] - 2026-12-04
 
 - Report final responses cut off by the model's output-token limit as failed Tasks in PTY and RPC. A later successful response can still recover the Task.
