@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.11] - 2026-12-05
+
+- When the Agent List has focus, `x` stops the selected live Task even if it is already on screen. When the input has focus, `x` types normally. Nested Tasks stop through their owner without stopping unrelated Tasks.
+
 ## [0.3.10] - 2026-12-04
 
 - Deliver background Task results on the Parent's next model request after the active tool batch, instead of waiting for the entire Parent run to finish. If the Parent is idle, the result starts a new turn.

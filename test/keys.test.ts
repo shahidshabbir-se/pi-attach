@@ -17,17 +17,17 @@ test("Up on main leaves the list, while lower rows move the selection", () => {
 	assert.equal(listUpAction(3), "move");
 });
 
-test("x forwarded to the child on screen is typing, not a stop", () => {
-	assert.equal(listStopAction("sa-viewed", "sa-viewed", true), "forward", "the viewed live child receives x");
+test("x in the list stops the selected live child even when it is on screen", () => {
+	assert.equal(listStopAction("sa-viewed", "sa-viewed", true), "stop", "the viewed live child can be stopped from the list");
 	assert.equal(listStopAction("sa-viewed", "sa-viewed", false), "forward", "a finished viewer still receives typing");
 	assert.equal(listStopAction("sa-other", "sa-viewed", true), "stop", "another live row is an explicit stop");
 	assert.equal(listStopAction("sa-other", "sa-viewed", false), "ignore", "a finished other row has nothing to stop");
 	assert.equal(listStopAction(undefined, "sa-viewed", true), "ignore", "x on main is not a stop");
 });
 
-test("nested x targets are compared by owner and Task, not by Task id alone", () => {
+test("x in the list can stop an attached nested Task", () => {
 	const nested = "nested:sa-holder:sa-kid";
-	assert.equal(listStopAction(nested, nested, true), "forward", "the nested Task on screen receives x");
+	assert.equal(listStopAction(nested, nested, true), "stop", "the selected nested Task can be stopped while viewed");
 	assert.equal(listStopAction("sa-holder", nested, true), "stop", "its holder is a different live row");
 	assert.equal(listStopAction(nested, "sa-holder", true), "stop", "a nested row while the holder is on screen is a different row");
 });

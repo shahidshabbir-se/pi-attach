@@ -2047,12 +2047,11 @@ export default function (pi: ExtensionAPI) {
 				returnToMain(ctx);
 				return { consume: true };
 			}
-			if (data === "x") {
+			if (matchesKey(data, "x")) {
 				const target = selectedTarget();
 				const live = target?.task.state === "running" || target?.task.state === "queued";
 				const action = listStopAction(target?.key, activeSelectionKey(), live);
-				// The selected row is the child on screen: this key belongs to its
-				// editor, so blur the list and let the child receive the typing.
+				// A finished viewer has no live Task to stop. Give its editor the key.
 				if (action === "forward") {
 					navMode = false;
 					repaint();

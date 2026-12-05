@@ -15,14 +15,13 @@ export function listUpAction(position: number): "blur" | "move" {
 /**
  * What `x` in a focused Agent List means for the selected row.
  *
- * A row that is already on screen belongs to the child's editor, not to the
- * list: typing `x` there must reach that editor instead of stopping the Task
- * the user is looking at. Any other live row is an explicit stop.
+ * A selected live row is an explicit stop, even if its child is on screen.
+ * A finished viewer has nothing to stop and may still receive typing.
  */
 export function listStopAction(selectedKey: string | undefined, viewedKey: string | undefined, live: boolean): "stop" | "forward" | "ignore" {
 	if (!selectedKey) return "ignore";
-	if (selectedKey === viewedKey) return "forward";
-	return live ? "stop" : "ignore";
+	if (live) return "stop";
+	return selectedKey === viewedKey ? "forward" : "ignore";
 }
 
 /** Selection follows a task across list changes; a removed task falls back to its nearest row. */

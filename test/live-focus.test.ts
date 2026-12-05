@@ -165,14 +165,15 @@ test("live PTY: child prompt, non-destructive x, and main/list focus", { skip: !
 		// Claude keeps the list focused when the child opens.
 		await waitFor("Enter did not keep the list focused", () => screen().includes("esc focus child"));
 
-		// x on the row already on screen is typing. It must blur the list into the
-		// child and leave the running child alive, not stop it.
-		await send("x", 1_500);
-		await waitFor("x did not reach the child editor", () => screen().includes("esc stop agent"), 20_000);
-		assert.doesNotMatch(screen(), /Live focus probe[^\n]*\bstopped\b/, "x stopped the viewed child");
+		// Blur the list, then type into the child without stopping it.
+		await send("\x1b", 800);
+		await waitFor("Esc did not blur the list", () => screen().includes("esc stop agent"));
+		await send("xyz-input-probe", 500);
+		await waitFor("x did not reach the child editor", () => screen().includes("xyz-input-probe"));
+		assert.doesNotMatch(screen(), /Live focus probe[^\n]*\bstopped\b/, "typing stopped the viewed child");
 		assert.match(screen(), /Live focus probe[^\n]*\brunning\b/, "the viewed child is no longer running");
 
-		// Clear the x the child received, then Down on its empty editor selects
+		// Clear the child's draft, then Down on its empty editor selects
 		// main. Up on main is the new way back to the child's input.
 		await send("\x15", 500); // ctrl+u clears Pi's editor
 		await send("\x1b[B", 500);
@@ -186,12 +187,9 @@ test("live PTY: child prompt, non-destructive x, and main/list focus", { skip: !
 		await send("\x1b[B", 500);
 		await waitFor("Down did not select the child", () => screen().includes("❯ ● explore") && screen().includes("x stop"));
 
-		// Esc while the list is focused gives the keyboard back to the child and
-		// must not stop it. This is the second half of the two-stage focus rule.
-		await send("\x1b", 800);
-		await waitFor("Esc did not blur the list", () => screen().includes("esc stop agent") && !screen().includes("↑↓ select"));
-		assert.doesNotMatch(screen(), /Live focus probe[^\n]*\bstopped\b/, "Esc in the list stopped the child");
-		assert.match(screen(), /Live focus probe[^\n]*\brunning\b/, "the child stopped while the list was focused");
+		// List focus owns x even when the selected child is already on screen.
+		await send("x", 800);
+		await waitFor("x in the list did not stop the viewed child", () => /Live focus probe[^\n]*\bstopped\b/.test(screen()));
 		assert.ok(raw.length > 0, "the terminal produced no output");
 	} finally {
 		child.kill();

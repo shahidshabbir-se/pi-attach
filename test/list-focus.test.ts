@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import extension from "../index.ts";
-import { listStopAction } from "../src/keys.ts";
 import { TaskRegistry, type Task } from "../src/tasks.ts";
 
 /**
@@ -182,15 +181,6 @@ test("Up on main leaves the list, and x stops only the selected Task", async () 
 	} finally {
 		await setup.shutdown();
 	}
-});
-
-test("x on the child already on screen is forwarded to its editor", () => {
-	// The input handler's viewed key is the nested target when one is open;
-	// otherwise it is the inline or reconstructed Task. listStopAction is the
-	// pure decision used there, exercised here for the handler's two cases.
-	assert.equal(listStopAction("sa-viewed", "sa-viewed", true), "forward");
-	assert.equal(listStopAction("nested:sa-holder:sa-kid", "nested:sa-holder:sa-kid", true), "forward");
-	assert.equal(listStopAction("sa-other", "sa-viewed", true), "stop");
 });
 
 test("a hidden embedded child list never consumes the keys meant for its view", async () => {
